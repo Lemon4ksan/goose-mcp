@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// MCP Streamable HTTP transport (2025-03-26 / 2025-06-18 / 2025-11-25) layered on wing_h1.
+namespace mcp_http;
+
+import std;
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wire.error;
+import wire.jsonrpc;
+import wire.codec;
+import types.protocol;
+import server.server;
+import server.stage;
+import server.result;
+import server.dispatch;
+import .sse;
+import .session;
+import .security;
+
+namespace h1 = wing_h1;
+
+const HTTP_MAX_EXTRA_HDRS: i64 = 1024;
+const HTTP_RECV_CHUNK:     i64 = 4096;
+
+struct HttpServerConfig {
+    endpoint_path:           const u8[:]               = "/mcp",
+    legacy_sse_path:         const u8[:]               = "/sse",
+    legacy_messages_path:    const u8[:]               = "/messages",
+    well_known_path:         const u8[:]               = "/.well-known/oauth-protected-resource",
+    require_session_id:      bool                      = true,
+    prefer_sse_response:     bool                      = false,
+    enable_legacy_sse:       bool                      = true,
+    sse_retry_ms:            u32                       = 3000,
+    session_idle_timeout_ms: i64                       = 0,
+    max_request_bytes:       i64                       = 4194304,
+    trust_x_forwarded_for:   bool                      = false,
+    origin_policy:           OriginPolicy              = new_origin_policy(),
+    auth_config:             AuthConfig                = AuthConfig { .. },
+    protected_resource:      ProtectedResourceMetadata = ProtectedResourceMetadata { .. },
+    rate_limit:              RateLimitConfig           = RateLimitConfig { enabled: true, capacity: 120, refill_per_sec: 60 },
+}
+
+root struct HttpServerState {
+    config:      HttpServerConfig   = HttpServerConfig { .. },
+    sessions:    SessionStore       = SessionStore { .. },
+    limiter:     IpRateLimiter      = IpRateLimiter { .. },
+    outbox:      mcp_server::Outbox = mcp_server::Outbox { .. },
+    pending_sse: mcp_server::Outbox = mcp_server::Outbox { .. },
+}
+
+fn init_http_state(state: HttpServerState&, cfg: HttpServerConfig = HttpServerConfig { .. }) {
+    state.config = cfg;
+    state.limiter = new_rate_limiter(cfg.rate_limit.capacity, cfg.rate_limit.refill_per_sec, cfg.rate_limit.enabled);
+}
+
+struct HttpResponseBuf {
+    status_code:  u16        = 200,
+    content_type: u8[..64]   = "application/json",
+    extra_hdrs:   u8[..1024] = [],
+    close_conn:   bool       = false,
+    body:         u8[>..]    = [],
+}
+
+// ---- HTTP/1.1 Wire Serialization & Chunked SSE Framing ----------------------
+
+fn append_http_header(res: HttpResponseBuf&, name: const u8[:], val: const u8[:]) -> bool {
+    guard h1::is_valid_token(name) && h1::is_valid_field_value(val) else { return false; }
+    let needed = name.len + 2 + val.len + 2;
+    guard res.extra_hdrs.len + needed <= res.extra_hdrs.cap else { return false; }
+    res.extra_hdrs.append(name);
+    res.extra_hdrs.append(": ");
+    res.extra_hdrs.append(val);
+    res.extra_hdrs.append("\r\n");
+    return true;
+}
+
+fn send_http_response<Io>(io: Io&, res: const HttpResponseBuf&, is_head: bool = false) -> bool {
+    guard res.status_code >= 100 && res.status_code <= 599 else { return false; }
+    var head: u8[>..] = [];
+    head.append("HTTP/1.1 ");
+    format(head, res.status_code);
+    head.push(' ');
+    head.append(h1::status_phrase(res.status_code));
+    head.append("\r\n");
+
+    if res.content_type.len > 0 {
+        head.append("Content-Type: ");
+        head.append(res.content_type[..]);
+        head.append("\r\n");
+    }
+    if !h1::is_empty_body_status(res.status_code) {
+        head.append("Content-Length: ");
+        format(head, res.body.len);
+        head.append("\r\n");
+    }
+    head.append(if res.close_conn { "Connection: close\r\n" } else { "Connection: keep-alive\r\n" });
+    head.append(res.extra_hdrs[..]);
+    head.append("\r\n");
+
+    guard h1::send_all(io, head[..]) else { return false; }
+    if !is_head && !h1::is_empty_body_status(res.status_code) && res.body.len > 0 {
+        return h1::send_all(io, res.body[..]);
+    }
+    return true;
+}
+
+fn send_http_status<Io>(
+    io:         Io&,
+    status:     u16,
+    body_text:  const u8[:],
+    close_conn: bool,
+    extra_name: const u8[:] = "",
+    extra_val:  const u8[:] = "",
+) -> bool {
+    var res = HttpResponseBuf { status_code: status, close_conn: close_conn, .. };
+    let _ = sec_try_set_buf(res.content_type, if body_text.len > 0 { "text/plain" } else { "" });
+    if extra_name.len > 0 {
+        let _ = append_http_header(res, extra_name, extra_val);
+    }
+    res.body.append(body_text);
+    return send_http_response(io, res);
+}
+
+fn send_http_401<Io>(io: Io&, cfg: const AuthConfig&, close_conn: bool) -> bool {
+    var www: u8[>..] = [];
+    let _ = format_www_authenticate(cfg, www);
+    return send_http_status(io, 401, "Unauthorized", close_conn, "WWW-Authenticate", www[..]);
+}
+
+fn send_http_429<Io>(io: Io&, verdict: const RateLimitVerdict&, close_conn: bool) -> bool {
+    var ra: u8[>..] = [];
+    let _ = format_retry_after(verdict, ra);
+    return send_http_status(io, 429, "Too Many Requests", close_conn, "Retry-After", ra[..]);
+}
+
+fn send_sse_stream_headers<Io>(io: Io&, session_id: const u8[:], close_conn: bool) -> bool {
+    var head: u8[>..] = [];
+    head.append("HTTP/1.1 200 OK\r\n");
+    head.append("Content-Type: text/event-stream\r\n");
+    head.append("Cache-Control: no-cache, no-transform\r\n");
+    head.append("Transfer-Encoding: chunked\r\n");
+    if session_id.len > 0 && is_valid_session_id(session_id) {
+        head.append("Mcp-Session-Id: ");
+        head.append(session_id);
+        head.append("\r\n");
+    }
+    head.append(if close_conn { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" });
+    return h1::send_all(io, head[..]);
+}
+
+fn send_http_chunk<Io>(io: Io&, data: const u8[:]) -> bool {
+    guard data.len > 0 else { return true; }
+    var frame: u8[>..] = [];
+    format_uint(frame, data.len as u64, 16);
+    frame.append("\r\n");
+    frame.append(data);
+    frame.append("\r\n");
+    return h1::send_all(io, frame[..]);
+}
+
+fn send_http_chunk_end<Io>(io: Io&) -> bool {
+    return h1::send_all(io, "0\r\n\r\n");
+}
+
+fn send_sse_chunk<Io>(
+    io:         Io&,
+    event_type: const u8[:],
+    data:       const u8[:],
+    id:         const u8[:] = "",
+    retry_ms:   u32         = 0,
+) -> bool {
+    var sse_buf: u8[>..] = [];
+    guard sse_encode_event(sse_buf, event_type, data, id, retry_ms) else { return false; }
+    return send_http_chunk(io, sse_buf[..]);
+}
+
+// ---- HTTP/1.1 Request Reader & Header Helpers -------------------------------
+
+fn consume_rx_prefix(rx_buf: u8[>..]&, consumed: i64) {
+    guard consumed > 0 else { return; }
+    if consumed >= rx_buf.len {
+        rx_buf.clear();
+        return;
+    }
+    let rem = rx_buf.len - consumed;
+    rx_buf[..rem].move_from(rx_buf[consumed..]);
+    rx_buf.resize(rem);
+}
+
+fn read_http_request<Io>(
+    io:              Io&,
+    rx_buf:          u8[>..]&,
+    max_total_bytes: i64,
+    timeout_ms:      u32 = 5000,
+) -> h1::RequestView, i64, h1::ParseStatus {
+    var empty = h1::RequestView { .. };
+    var chunk: u8[4096] = [0; 4096];
+    let limit = max(max_total_bytes, h1::MAX_H1_HEAD_BYTES);
+
+    loop {
+        if rx_buf.len > 0 {
+            let req, consumed, st = h1::parse_request_view(rx_buf[..]);
+            if st != h1::ParseStatus.Incomplete {
+                return req, consumed, st;
+            }
+        }
+        if rx_buf.len >= limit {
+            return empty, 0, h1::ParseStatus.PayloadTooLarge;
+        }
+        let recvd = io.recv_slice(chunk[..], timeout_ms);
+        if recvd <= 0 {
+            return empty, 0, h1::ParseStatus.Incomplete;
+        }
+        let n = recvd as i64;
+        guard n > 0 && n <= chunk.len else { return empty, 0, h1::ParseStatus.BadRequest; }
+        if rx_buf.len + n > limit {
+            return empty, 0, h1::ParseStatus.PayloadTooLarge;
+        }
+        rx_buf.append(chunk[..n]);
+    }
+}
+
+fn split_media_type_token(raw: const u8[:]) -> const u8[:] {
+    var end = raw.len;
+    for b, i in raw {
+        if b == ';' {
+            end = i;
+            break;
+        }
+    }
+    return sec_trim_ows(raw[..end]);
+}
+
+fn parse_accept_header(accept_hdr: const u8[:]) -> bool, bool {
+    let clean = sec_trim_ows(accept_hdr);
+    if clean.len == 0 {
+        return true, false;
+    }
+    var accepts_json = false;
+    var accepts_sse = false;
+    var start: i64 = 0;
+    for i in (clean.len + 1) {
+        if i == clean.len || clean[i] == ',' {
+            let item = split_media_type_token(clean[start..i]);
+            if sec_eq_ascii_fold(item, "application/json") || sec_eq_ascii_fold(item, "application/*") {
+                accepts_json = true;
+            } else if sec_eq_ascii_fold(item, "text/event-stream") || sec_eq_ascii_fold(item, "text/*") {
+                accepts_sse = true;
+            } else if item == "*/*" {
+                accepts_json = true;
+                accepts_sse = true;
+            }
+            start = i + 1;
+        }
+    }
+    return accepts_json, accepts_sse;
+}
+
+fn is_json_content_type(ct_hdr: const u8[:]) -> bool {
+    let media = split_media_type_token(ct_hdr);
+    return sec_eq_ascii_fold(media, "application/json");
+}
+
+fn decode_chunked_http_body(
+    raw_body:  const u8[:],
+    max_bytes: i64,
+    out_body:  u8[>..]&,
+) -> u16 {
+    var cursor: i64 = 0;
+    while cursor < raw_body.len {
+        let d_start, d_end, st = h1::parse_next_chunk_span(raw_body, cursor);
+        if st == h1::ParseStatus.PayloadTooLarge { return 413; }
+        if st != h1::ParseStatus.Complete { return 400; }
+        if d_start == d_end { return 0; }
+        guard d_start >= 0 && d_start <= d_end && d_end <= raw_body.len else { return 400; }
+        let seg_len = d_end - d_start;
+        if out_body.len + seg_len > max_bytes { return 413; }
+        out_body.append(raw_body[d_start..d_end]);
+    }
+    return 400;
+}
+
+fn decode_http_body(
+    req:       const h1::RequestView&,
+    max_bytes: i64,
+    out_body:  u8[>..]&,
+) -> u16 {
+    out_body.clear();
+    if (req.flags & h1::H1_FLAG_HAS_TE) != 0 {
+        return decode_chunked_http_body(req.body, max_bytes, out_body);
+    }
+    if req.body.len > max_bytes {
+        return 413;
+    }
+    out_body.append(req.body);
+    return 0;
+}
+
+fn first_forwarded_ip(xff: const u8[:]) -> const u8[:] {
+    var end = xff.len;
+    for b, i in xff {
+        if b == ',' {
+            end = i;
+            break;
+        }
+    }
+    return sec_trim_ows(xff[..end]);
+}
+
+fn resolve_client_ip(req: const h1::RequestView&, cfg: const HttpServerConfig&, peer_ip: const u8[:]) -> const u8[:] {
+    if cfg.trust_x_forwarded_for {
+        let xff = h1::header(req, "x-forwarded-for");
+        if xff.len > 0 {
+            let first = first_forwarded_ip(xff);
+            if first.len > 0 { return first; }
+        }
+    }
+    return if peer_ip.len > 0 { peer_ip } else { "127.0.0.1" };
+}
+
+// ---- Security Gate & Protocol Header Validation -----------------------------
+
+fn run_http_security_gate<Io, Verifier>(
+    io:         Io&,
+    state:      HttpServerState&,
+    verifier:   const Verifier&,
+    req:        const h1::RequestView&,
+    peer_ip:    const u8[:],
+    now_ms:     i64,
+    close_conn: bool,
+    check_auth: bool = true,
+) -> bool {
+    let origin = h1::header(req, "origin");
+    let has_origin = h1::has_header(req, "origin");
+    if check_origin_status(state.config.origin_policy, origin, has_origin) == HTTP_STATUS_FORBIDDEN {
+        let _ = send_http_status(io, 403, "Forbidden: Origin not allowed", close_conn);
+        return false;
+    }
+
+    let ip = resolve_client_ip(req, state.config, peer_ip);
+    let verdict = check_rate_limit(state.limiter, ip, now_ms);
+    if !verdict.allowed {
+        let _ = send_http_429(io, verdict, close_conn);
+        return false;
+    }
+
+    if check_auth {
+        let auth_hdr = h1::header(req, "authorization");
+        if !verify_request_auth(verifier, state.config.auth_config, auth_hdr) {
+            let _ = send_http_401(io, state.config.auth_config, close_conn);
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_valid_mcp_protocol_header(req: const h1::RequestView&) -> bool {
+    if !h1::has_header(req, "mcp-protocol-version") {
+        return true;
+    }
+    let ver_str = h1::header(req, "mcp-protocol-version");
+    let _, ok = mcp_types::parse_protocol_version(ver_str);
+    return ok;
+}
+
+fn inspect_incoming_rpc_packet(srv: const mcp_server::Server&, raw_body: const u8[:]) -> bool, bool {
+    let allow_batch = if srv.version_negotiated {
+        mcp_types::supports_jsonrpc_batch(srv.negotiated_version)
+    } else {
+        srv.config.allow_legacy_batch
+    };
+    let cfg = mcp_wire::WireConfig {
+        max_message_bytes: srv.config.max_message_bytes,
+        max_json_depth:    mcp_wire::MAX_JSON_DEPTH,
+        allow_batch:       allow_batch,
+    };
+    var pkt = mcp_wire::DecodedPacket { .. };
+    guard mcp_wire::decode_packet(raw_body, cfg, pkt) else { return false, false; }
+    guard pkt.kind == mcp_wire::PacketKind.Single && pkt.items.len == 1 else {
+        return false, false;
+    }
+    match pkt.items[0] {
+        Ok m => {
+            match m.msg {
+                Request r => { return r.method[..] == "initialize", false; },
+                Notification n => { return false, n.method[..] == "notifications/initialized"; },
+                _ => { return false, false; },
+            }
+        },
+        _ => { return false, false; },
+    }
+}
+
+fn validate_post_session<Io>(
+    io:         Io&,
+    srv:        const mcp_server::Server&,
+    state:      HttpServerState&,
+    req:        const h1::RequestView&,
+    is_init:    bool,
+    now_ms:     i64,
+    close_conn: bool,
+) -> i64, bool {
+    if srv.config.stateless || !state.config.require_session_id || is_init {
+        let sid_hdr = h1::header(req, "mcp-session-id");
+        if sid_hdr.len > 0 {
+            let slot, ok = find_session(state.sessions, sid_hdr);
+            if ok {
+                let _ = touch_session(state.sessions, slot, now_ms);
+                return slot, true;
+            }
+        }
+        return -1, true;
+    }
+
+    let sid = h1::header(req, "mcp-session-id");
+    if sid.len == 0 {
+        let _ = send_http_status(io, 400, "Missing Mcp-Session-Id", close_conn);
+        return -1, false;
+    }
+    let slot, found = find_session(state.sessions, sid);
+    if !found {
+        let _ = send_http_status(io, 404, "Session not found", close_conn);
+        return -1, false;
+    }
+    let _ = touch_session(state.sessions, slot, now_ms);
+    return slot, true;
+}
+
+// ---- Streamable HTTP Endpoint Handlers --------------------------------------
+
+fn handle_well_known_resource<Io, Verifier>(
+    io:         Io&,
+    state:      HttpServerState&,
+    verifier:   const Verifier&,
+    req:        const h1::RequestView&,
+    peer_ip:    const u8[:],
+    now_ms:     i64,
+    close_conn: bool,
+) -> bool {
+    guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn, false) else {
+        return true;
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return send_http_status(io, 405, "Method Not Allowed", close_conn, "Allow", "GET, HEAD");
+    }
+    var res = HttpResponseBuf { status_code: 200, close_conn: close_conn, .. };
+    guard format_protected_resource_metadata(state.config.protected_resource, res.body) else {
+        return send_http_status(io, 404, "Protected resource metadata not configured", close_conn);
+    }
+    return send_http_response(io, res, req.method == "HEAD");
+}
+
+fn send_post_sse_frames<Io>(
+    io:         Io&,
+    state:      HttpServerState&,
+    sess_slot:  i64,
+    sid_copy:   const u8[:],
+    close_conn: bool,
+) -> bool {
+    guard send_sse_stream_headers(io, sid_copy, close_conn) else { return false; }
+    let n = mcp_server::frame_count(state.outbox);
+    for i in n {
+        let frame = mcp_server::frame_at(state.outbox, i);
+        var ev_id: u8[..64] = [];
+        if sess_slot >= 0 {
+            let _ = push_replay_event(state.sessions, sess_slot, "message", frame, ev_id);
+        }
+        guard send_sse_chunk(io, "message", frame, ev_id[..], 0) else { return false; }
+    }
+    return send_http_chunk_end(io);
+}
+
+fn send_post_json_frame<Io>(
+    io:         Io&,
+    state:      HttpServerState&,
+    sid_copy:   const u8[:],
+    close_conn: bool,
+) -> bool {
+    var res = HttpResponseBuf { status_code: 200, close_conn: close_conn, .. };
+    if sid_copy.len > 0 {
+        let _ = append_http_header(res, "Mcp-Session-Id", sid_copy);
+    }
+    res.body.append(mcp_server::frame_at(state.outbox, 0));
+    return send_http_response(io, res);
+}
+
+fn send_post_accepted<Io>(io: Io&, sid_copy: const u8[:], close_conn: bool) -> bool {
+    if sid_copy.len > 0 {
+        return send_http_status(io, 202, "", close_conn, "Mcp-Session-Id", sid_copy);
+    }
+    return send_http_status(io, 202, "", close_conn);
+}
+
+fn maybe_create_post_session(
+    srv:            const mcp_server::Server&,
+    state:          HttpServerState&,
+    is_init:        bool,
+    prev_lifecycle: mcp_types::ServerLifecycleState,
+    now_ms:         i64,
+    sess_slot:      i64&,
+    sid_out:        u8[..64]&,
+) {
+    if sess_slot >= 0 {
+        let _ = sec_try_set_buf(sid_out, get_session_id(state.sessions, sess_slot));
+        return;
+    }
+    guard is_init &&
+        !srv.config.stateless &&
+        prev_lifecycle == mcp_types::ServerLifecycleState.Uninitialized &&
+        srv.lifecycle == mcp_types::ServerLifecycleState.Initializing else {
+        return;
+    }
+    let ver_str = mcp_types::protocol_version_str(srv.negotiated_version);
+    let new_slot, ok = create_session(state.sessions, ver_str, now_ms);
+    if ok {
+        sess_slot = new_slot;
+        let _ = sec_try_set_buf(sid_out, get_session_id(state.sessions, new_slot));
+    }
+}
+
+fn validate_post_headers<Io>(
+    io:          Io&,
+    state:       const HttpServerState&,
+    req:         const h1::RequestView&,
+    close_conn:  bool,
+    accepts_sse: bool&,
+) -> bool {
+    let ok_json, ok_sse = parse_accept_header(h1::header(req, "accept"));
+    accepts_sse = ok_sse;
+    if !ok_json && !ok_sse {
+        let _ = send_http_status(io, 406, "Not Acceptable", close_conn);
+        return false;
+    }
+    if !is_json_content_type(h1::header(req, "content-type")) {
+        let _ = send_http_status(io, 415, "Unsupported Media Type", close_conn);
+        return false;
+    }
+    if !is_valid_mcp_protocol_header(req) {
+        let _ = send_http_status(io, 400, "Unsupported MCP-Protocol-Version", close_conn);
+        return false;
+    }
+    return true;
+}
+
+// Handles Streamable HTTP `POST /mcp`.
+fn handle_mcp_post<Io, Stage, Verifier, F>(
+    io:         Io&,
+    srv:        mcp_server::Server&,
+    state:      HttpServerState&,
+    stage:      Stage&,
+    verifier:   const Verifier&,
+    req:        const h1::RequestView&,
+    peer_ip:    const u8[:],
+    now_ms:     i64,
+    close_conn: bool,
+) -> bool {
+    guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
+        return true;
+    }
+    var accepts_sse = false;
+    guard validate_post_headers(io, state, req, close_conn, accepts_sse) else {
+        return true;
+    }
+
+    var body_buf: u8[>..] = [];
+    let body_err = decode_http_body(req, state.config.max_request_bytes, body_buf);
+    if body_err != 0 {
+        let _ = send_http_status(io, body_err, "Invalid request body", close_conn);
+        return true;
+    }
+
+    let is_init, is_inited = inspect_incoming_rpc_packet(srv, body_buf[..]);
+    var sess_slot, ok_sess = validate_post_session(io, srv, state, req, is_init, now_ms, close_conn);
+    guard ok_sess else { return true; }
+
+    mcp_server::set_now_ms(srv, now_ms);
+    mcp_server::clear(state.outbox);
+    let prev_lifecycle = srv.lifecycle;
+    var pump = mcp_server::NoOpPump {};
+    let ok_disp = mcp_server::dispatch_frame<Stage, mcp_server::NoOpPump>(
+        srv, body_buf[..], stage, pump, state.outbox,
+    ) { ctx, ev => F(ctx, ev); };
+    guard ok_disp else {
+        let _ = send_http_status(io, 500, "Server closed or aborted", true);
+        return false;
+    }
+
+    var sid_copy: u8[..64] = [];
+    maybe_create_post_session(srv, state, is_init, prev_lifecycle, now_ms, sess_slot, sid_copy);
+    if is_inited && sess_slot >= 0 {
+        let _ = set_session_initialized(state.sessions, sess_slot, true);
+    }
+
+    let n_frames = mcp_server::frame_count(state.outbox);
+    if n_frames == 0 {
+        return send_post_accepted(io, sid_copy[..], close_conn);
+    }
+    if accepts_sse && (state.config.prefer_sse_response || n_frames > 1) {
+        return send_post_sse_frames(io, state, sess_slot, sid_copy[..], close_conn);
+    }
+    return send_post_json_frame(io, state, sid_copy[..], close_conn);
+}
+
+fn validate_session_required_header<Io>(
+    io:         Io&,
+    srv:        const mcp_server::Server&,
+    state:      HttpServerState&,
+    req:        const h1::RequestView&,
+    now_ms:     i64,
+    close_conn: bool,
+) -> i64, bool {
+    if srv.config.stateless || !state.config.require_session_id {
+        let sid_hdr = h1::header(req, "mcp-session-id");
+        if sid_hdr.len > 0 {
+            let slot, ok = find_session(state.sessions, sid_hdr);
+            if ok {
+                let _ = touch_session(state.sessions, slot, now_ms);
+                return slot, true;
+            }
+        }
+        return -1, true;
+    }
+    let sid = h1::header(req, "mcp-session-id");
+    if sid.len == 0 {
+        let _ = send_http_status(io, 400, "Missing Mcp-Session-Id", close_conn);
+        return -1, false;
+    }
+    let slot, ok = find_session(state.sessions, sid);
+    if !ok {
+        let _ = send_http_status(io, 404, "Session not found", close_conn);
+        return -1, false;
+    }
+    let _ = touch_session(state.sessions, slot, now_ms);
+    return slot, true;
+}
+
+fn flush_sse_replay_and_pending<Io>(
+    io:            Io&,
+    state:         HttpServerState&,
+    sess_slot:     i64,
+    last_event_id: const u8[:],
+) -> bool {
+    var stream_ok = true;
+    var replayed: i64 = 0;
+    if sess_slot >= 0 && last_event_id.len > 0 {
+        let _ = replay_after(state.sessions, sess_slot, last_event_id) { ev =>
+            if stream_ok {
+                stream_ok = send_sse_chunk(io, ev.event, ev.data, ev.id, 0);
+                replayed += 1;
+            }
+        };
+    }
+    guard stream_ok else { return false; }
+
+    let pending_n = mcp_server::frame_count(state.pending_sse);
+    for i in pending_n {
+        let frame = mcp_server::frame_at(state.pending_sse, i);
+        var ev_id: u8[..64] = [];
+        if sess_slot >= 0 {
+            let _ = push_replay_event(state.sessions, sess_slot, "message", frame, ev_id);
+        }
+        guard send_sse_chunk(io, "message", frame, ev_id[..], 0) else { return false; }
+    }
+    mcp_server::clear(state.pending_sse);
+
+    if replayed == 0 && pending_n == 0 && sess_slot >= 0 {
+        var prime_id: u8[..64] = [];
+        if push_replay_event(state.sessions, sess_slot, "message", "", prime_id) {
+            guard send_sse_chunk(io, "", "", prime_id[..], state.config.sse_retry_ms) else { return false; }
+        }
+    }
+    return send_http_chunk_end(io);
+}
+
+// Handles Streamable HTTP `GET /mcp` (SSE stream + `Last-Event-ID` replay + pending server frames).
+fn handle_mcp_get<Io, Verifier>(
+    io:         Io&,
+    srv:        const mcp_server::Server&,
+    state:      HttpServerState&,
+    verifier:   const Verifier&,
+    req:        const h1::RequestView&,
+    peer_ip:    const u8[:],
+    now_ms:     i64,
+    close_conn: bool,
+) -> bool {
+    guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
+        return true;
+    }
+    let _, ok_sse = parse_accept_header(h1::header(req, "accept"));
+    if !ok_sse {
+        return send_http_status(io, 406, "Accept must include text/event-stream", close_conn);
+    }
+    if !is_valid_mcp_protocol_header(req) {
+        return send_http_status(io, 400, "Unsupported MCP-Protocol-Version", close_conn);
+    }
+
+    let slot, ok_sess = validate_session_required_header(io, srv, state, req, now_ms, close_conn);
+    guard ok_sess else { return true; }
+
+    var sid_copy: u8[..64] = [];
+    if slot >= 0 {
+        let _ = sec_try_set_buf(sid_copy, get_session_id(state.sessions, slot));
+    }
+    guard send_sse_stream_headers(io, sid_copy[..], close_conn) else { return false; }
+    return flush_sse_replay_and_pending(io, state, slot, h1::header(req, "last-event-id"));
+}
+
+// Handles Streamable HTTP `DELETE /mcp` (session termination).
+fn handle_mcp_delete<Io, Verifier>(
+    io:         Io&,
+    srv:        const mcp_server::Server&,
+    state:      HttpServerState&,
+    verifier:   const Verifier&,
+    req:        const h1::RequestView&,
+    peer_ip:    const u8[:],
+    now_ms:     i64,
+    close_conn: bool,
+) -> bool {
+    guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
+        return true;
+    }
+    if srv.config.stateless || !state.config.require_session_id {
+        return send_http_status(io, 200, "", close_conn);
+    }
+    let sid = h1::header(req, "mcp-session-id");
+    if sid.len == 0 {
+        return send_http_status(io, 400, "Missing Mcp-Session-Id", close_conn);
+    }
+    if !close_session(state.sessions, sid) {
+        return send_http_status(io, 404, "Session not found", close_conn);
+    }
+    return send_http_status(io, 200, "", close_conn);
+}
