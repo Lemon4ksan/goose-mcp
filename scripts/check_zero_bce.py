@@ -45,24 +45,38 @@ NON_SHIPPING_PREFIXES = (
 
 PACKAGE_TARGETS: dict[str, list[str]] = {
     "wire": ["tests/wire_test.goose", "tests/fuzz/wire_fuzz.goose"],
-    "schema": ["tests/schema_test.goose", "tests/fuzz/wire_fuzz.goose"],
-    "types": ["tests/uri_template_test.goose", "tests/client_server_roundtrip_test.goose"],
+    "schema": [
+        "tests/schema_test.goose",
+        "tests/fuzz/wire_fuzz.goose",
+        "tests/api_coverage_test.goose",
+    ],
+    "types": [
+        "tests/uri_template_test.goose",
+        "tests/client_server_roundtrip_test.goose",
+        "tests/api_coverage_test.goose",
+    ],
     "server": [
         "tests/uri_template_test.goose",
         "tests/server_lifecycle_test.goose",
         "tests/tasks_test.goose",
         "tests/client_server_roundtrip_test.goose",
+        "tests/api_coverage_test.goose",
     ],
-    "client": ["tests/client_server_roundtrip_test.goose"],
+    "client": [
+        "tests/client_server_roundtrip_test.goose",
+        "tests/api_coverage_test.goose",
+    ],
     "transport": [
         "tests/stdio_memory_test.goose",
         "tests/client_server_roundtrip_test.goose",
         "examples/echo_stdio.goose",
+        "tests/api_coverage_test.goose",
     ],
     "http": [
         "tests/http_unit_test.goose",
         "tests/http_streamable_test.goose",
         "examples/http_server.goose",
+        "tests/api_coverage_test.goose",
     ],
 }
 
@@ -76,11 +90,13 @@ ROOT_TARGETS: dict[str, list[str]] = {
         "tests/client_server_roundtrip_test.goose",
         "examples/echo_stdio.goose",
         "examples/tf2_demo_stub.goose",
+        "tests/api_coverage_test.goose",
     ],
     "mcp_http.goose": [
         "tests/http_unit_test.goose",
         "tests/http_streamable_test.goose",
         "examples/http_server.goose",
+        "tests/api_coverage_test.goose",
     ],
 }
 

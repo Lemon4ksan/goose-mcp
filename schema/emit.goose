@@ -13,38 +13,37 @@ fn emit_json(s: const Schema&, out: u8[>..]&) {
     emit_node(s.root, out, 0);
 }
 
-fn is_plain_json_str(s: const u8[:]) -> bool {
-    for c in s {
-        if c < 0x20 || c == '"' || c == '\\' { return false; }
-    }
-    return true;
-}
-
-fn hex_digit(n: u8) -> u8 {
+fn json_hex_digit(n: u8) -> u8 {
     let d = n & 15;
     return if d < 10 { '0' + d } else { 'a' + (d - 10) };
 }
 
-fn write_json_str_escaped(out: u8[>..]&, s: const u8[:]) {
-    for c in s {
-        if c >= 0x20 && c != '"' && c != '\\' { out.push(c); continue; }
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c == 8 { out.append("\\b"); }
-        else if c == 12 { out.append("\\f"); }
-        else {
-            out.append("\\u00");
-            out.push(hex_digit(c >> 4));
-            out.push(hex_digit(c));
-        }
-    }
+fn is_plain_json_str(s: const u8[:]) -> bool {
+    for c in s { if c < 0x20 || c == '"' || c == '\\' { return false; } }
+    return true;
+}
+
+fn write_json_escaped_char(out: u8[>..]&, c: u8) {
+    if c == '"' || c == '\\' { out.push('\\'); out.push(c); return; }
+    if c == '\n' { out.append("\\n"); return; }
+    if c == '\r' { out.append("\\r"); return; }
+    if c == '\t' { out.append("\\t"); return; }
+    if c == 8 { out.append("\\b"); return; }
+    if c == 12 { out.append("\\f"); return; }
+    out.append("\\u00");
+    out.push(json_hex_digit(c >> 4));
+    out.push(json_hex_digit(c));
 }
 
 fn write_json_str(out: u8[>..]&, s: const u8[:]) {
     out.push('"');
-    if is_plain_json_str(s) { out.append(s); } else { write_json_str_escaped(out, s); }
+    if is_plain_json_str(s) {
+        out.append(s);
+    } else {
+        for c in s {
+            if c >= 0x20 && c != '"' && c != '\\' { out.push(c); } else { write_json_escaped_char(out, c); }
+        }
+    }
     out.push('"');
 }
 

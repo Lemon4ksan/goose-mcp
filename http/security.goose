@@ -19,6 +19,8 @@ const HTTP_STATUS_UNAUTHORIZED: u16 = 401;
 const HTTP_STATUS_FORBIDDEN:    u16 = 403;
 const HTTP_STATUS_RATE_LIMITED: u16 = 429;
 
+extern fn native_mcp_tcp_get_peer_ip(sock_fd: i64, out_ip: u8[:]) -> i32 = "wing_tcp_get_peer_ip";
+
 // ---- Shared String & Buffer Helpers -----------------------------------------
 
 fn sec_trim_ows(s: const u8[:]) -> const u8[:] {
@@ -537,4 +539,19 @@ fn format_retry_after(verdict: const RateLimitVerdict&, out: u8[>..]&) -> bool {
     guard !verdict.allowed else { return false; }
     format(out, max(verdict.retry_after_sec, 1));
     return true;
+}
+
+// Extracts peer IP from a connected TCP socket descriptor, falling back to "127.0.0.1".
+fn get_tcp_peer_ip(sock_fd: i64, out_buf: u8[..64]&) -> const u8[:] {
+    out_buf.clear();
+    if sock_fd > 0 {
+        var tmp: u8[64] = [0; 64];
+        let n = native_mcp_tcp_get_peer_ip(sock_fd, tmp[..]) as i64;
+        if n > 0 && n <= tmp.len && n <= out_buf.cap {
+            out_buf.append(tmp[..n]);
+            return out_buf[..];
+        }
+    }
+    let _ = sec_try_set_buf(out_buf, "127.0.0.1");
+    return out_buf[..];
 }

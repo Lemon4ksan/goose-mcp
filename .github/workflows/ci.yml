@@ -45,16 +45,16 @@ jobs:
       - name: Install and run ruff
         run: |
           python3 -m pip install --no-cache-dir ruff
-          ruff check tools/
+          ruff check tools/ scripts/
 
   check:
-    name: Check (${{ matrix.os }})
+    name: Check, test, bench, and 0-BCE (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ ubuntu-24.04, macos-15, windows-latest ]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -62,15 +62,63 @@ jobs:
       - name: Setup Goose compiler
         uses: ./.github/actions/setup-goose
 
-      - name: Typecheck Goose sources
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Typecheck Goose packages, tests, examples, and benchmarks
         shell: bash
         run: |
-          shopt -s nullglob globstar
-          files=(**/*.goose)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "No .goose files yet; skipping goose check."
-            exit 0
-          fi
-          for f in *.goose; do
+          set -euo pipefail
+          for f in mcp.goose mcp_http.goose tests/*_test.goose tests/fuzz/wire_fuzz.goose examples/*.goose bench/mcp_bench.goose; do
+            echo "==> goose check $f"
             goose check "$f"
           done
+
+      - name: Build examples
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ext=""
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          for f in examples/*.goose; do
+            name="$(basename "${f%.goose}")"
+            echo "==> goose build $f"
+            goose build -O2 -o "build/${name}${ext}" "$f"
+          done
+
+      - name: Run Goose test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ext=""
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            ext=".exe"
+          fi
+          for f in tests/*_test.goose tests/fuzz/wire_fuzz.goose; do
+            name="$(basename "${f%.goose}")"
+            echo "==> goose build & run $f"
+            goose build -O2 -o "build/${name}${ext}" "$f"
+            "build/${name}${ext}"
+          done
+
+      - name: Run benchmark smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          goose run -O2 bench/mcp_bench.goose
+
+      - name: Enforce hard 0-BCE gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=python3
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY=python
+          fi
+          "$PY" scripts/check_zero_bce.py --all

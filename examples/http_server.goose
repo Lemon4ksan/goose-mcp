@@ -29,29 +29,48 @@ fn main() {
         ..
     };
 
+    var host_env: u8[>..] = [];
+    let has_host = ::env("MCP_HTTP_HOST", host_env);
+    let host: const u8[:] = if has_host && host_env.len > 0 { host_env[..] } else { "127.0.0.1" };
+
+    var port:     u16     = 8080;
+    var port_env: u8[>..] = [];
+    if ::env("MCP_HTTP_PORT", port_env) && port_env.len > 0 {
+        let parsed, ok_p = parse_int(port_env[..], 10);
+        if ok_p && parsed > 0 && parsed <= 65535 {
+            port = parsed as u16;
+        }
+    }
+
+    var meta_url: u8[>..] = [];
+    format(meta_url, "http://", host, ":", port, "/.well-known/oauth-protected-resource");
+    var res_url: u8[>..] = [];
+    format(res_url, "http://", host, ":", port, "/mcp");
+
     var token_env: u8[>..] = [];
     if ::env("MCP_BEARER_TOKEN", token_env) && token_env.len > 0 {
         cfg.auth_config.required = true;
         let _ = http::set_bearer_token(cfg.auth_config, token_env[..]);
-        let _ = http::set_resource_metadata_url(
-            cfg.auth_config,
-            "http://127.0.0.1:8080/.well-known/oauth-protected-resource",
-        );
-        let _ = http::set_protected_resource(cfg.protected_resource, "http://127.0.0.1:8080/mcp");
+        let _ = http::set_resource_metadata_url(cfg.auth_config, meta_url[..]);
+        let _ = http::set_protected_resource(cfg.protected_resource, res_url[..]);
         let _ = http::add_authorization_server(cfg.protected_resource, "https://auth.example.com");
         let _ = http::add_scope_supported(cfg.protected_resource, "mcp:tools");
     }
 
     var state = http::HttpServerState { .. };
     http::init_http_state(state, cfg);
-    var lis, ok = h1::tcp_listen("127.0.0.1", 8080, 128);
+    var lis, ok = h1::tcp_listen(host, port, 128);
     guard ok else {
-        ::write_stderr("failed to bind 127.0.0.1:8080\n");
+        var err_msg: u8[>..] = [];
+        format(err_msg, "failed to bind ", host, ":", port, "\n");
+        ::write_stderr(err_msg[..]);
         exit(1);
     }
     defer h1::close(lis);
 
-    ::write_stderr("goose-mcp HTTP server listening on http://127.0.0.1:8080/mcp\n");
+    var ready_msg: u8[>..] = [];
+    format(ready_msg, "goose-mcp HTTP server listening on http://", host, ":", lis.port, "/mcp\n");
+    ::write_stderr(ready_msg[..]);
 
     let _ = http::serve_http_listener(lis, srv, state, 0, 1000) { ctx, ev =>
         match ev {

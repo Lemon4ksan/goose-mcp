@@ -16,8 +16,6 @@ import server.result;
 import server.dispatch;
 import .memory;
 
-const STDIO_READ_CHUNK_BYTES: i64 = 4096;
-
 enum StdioLineStatus {
     None,
     Line,
@@ -161,19 +159,28 @@ fn poll_stdio_line(r: StdioLineReader&, max_bytes: i64, out_line: u8[>..]&) -> S
     return StdioLineStatus.Eof;
 }
 
-// Reads bounded `os::read_stdin` chunks until a full line, oversized line, or EOF is observed.
+// Reads newline-delimited lines from stdin (non-blocking per line) until a frame, oversized error, or EOF.
 fn read_next_stdio_line(r: StdioLineReader&, max_bytes: i64, out_line: u8[>..]&) -> StdioLineStatus {
+    let limit = if max_bytes > 0 { max_bytes } else { mcp_wire::DEFAULT_MAX_MESSAGE_BYTES };
     var chunk: u8[>..] = [];
     loop {
         let st = poll_stdio_line(r, max_bytes, out_line);
         if st != StdioLineStatus.None { return st; }
         chunk.clear();
-        let ok = ::read_stdin(chunk, STDIO_READ_CHUNK_BYTES);
-        if !ok || chunk.len == 0 {
+        let ok = ::read_line(chunk);
+        if !ok {
             mark_stdio_eof(r);
-        } else {
-            feed_stdio_bytes(r, chunk[..]);
+            continue;
         }
+        strip_trailing_cr(chunk);
+        if r.line_buf.len == 0 && !r.discarding {
+            if chunk.len > limit { return StdioLineStatus.Oversized; }
+            out_line.clear();
+            out_line.append(chunk[..]);
+            return StdioLineStatus.Line;
+        }
+        feed_stdio_bytes(r, chunk[..]);
+        feed_stdio_bytes(r, "\n");
     }
 }
 

@@ -58,6 +58,101 @@ fn dispatch_test_event<Pump>(ctx: server::RequestCtx<Pump>&, ev: server::ServerE
     }
 }
 
+fn send_http_req_raw(
+    port:       u16,
+    method:     const u8[:],
+    target:     const u8[:],
+    extra_hdrs: const u8[:],
+    body:       const u8[:],
+) -> h1::TcpStream, bool {
+    var cli, ok_c = h1::tcp_connect("127.0.0.1", port, 2000);
+    guard ok_c else { return h1::TcpStream { .. }, false; }
+    var tx_buf: u8[..4096] = [];
+    guard h1::encode_client_request(method, target, "127.0.0.1", extra_hdrs, body, tx_buf) else {
+        h1::close(cli);
+        return h1::TcpStream { .. }, false;
+    }
+    guard h1::send_all(cli, tx_buf[..]) else {
+        h1::close(cli);
+        return h1::TcpStream { .. }, false;
+    }
+    return cli, true;
+}
+
+fn recv_http_head_and_some(cli: h1::TcpStream&, rx_buf: u8[>..]&, min_bytes: i64 = 1) -> bool {
+    var chunk: u8[4096] = [0; 4096];
+    for _ in 20 {
+        let n = h1::recv_slice(cli, chunk[..], 500);
+        if n > 0 {
+            rx_buf.append(chunk[..n]);
+            if rx_buf.len >= min_bytes {
+                return true;
+            }
+        } else if n == 0 {
+            return rx_buf.len >= min_bytes;
+        }
+    }
+    return rx_buf.len >= min_bytes;
+}
+
+fn find_hdr_end(buf: const u8[:]) -> i64 {
+    guard buf.len >= 4 else { return -1; }
+    for i in 0..(buf.len - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return i + 4;
+        }
+    }
+    return -1;
+}
+
+fn extract_chunked_data_best_effort(raw_chunks: const u8[:], out_data: u8[>..]&) {
+    out_data.clear();
+    var cursor: i64 = 0;
+    loop {
+        if cursor >= raw_chunks.len { break; }
+        let d_start, d_end, st = h1::parse_next_chunk_span(raw_chunks, cursor);
+        if st != h1::ParseStatus.Complete { break; }
+        if d_start == d_end { break; }
+        if d_start >= 0 && d_start <= d_end && d_end <= raw_chunks.len {
+            out_data.append(raw_chunks[d_start..d_end]);
+        }
+    }
+}
+
+fn reactor_roundtrip(
+    reactor:    http::HttpReactor&,
+    lis:        const h1::TcpListener&,
+    srv:        server::Server&,
+    state:      http::HttpServerState&,
+    id_echo:    i32,
+    method:     const u8[:],
+    target:     const u8[:],
+    extra_hdrs: const u8[:],
+    body:       const u8[:],
+    rx_buf:     u8[>..]&,
+) -> h1::ResponseHeadView, bool {
+    var hdrs: u8[>..] = [];
+    hdrs.append(extra_hdrs);
+    hdrs.append("Connection: close\r\n");
+    var cli, ok_s = send_http_req_raw(lis.port, method, target, hdrs[..], body);
+    guard ok_s else { return h1::ResponseHeadView { .. }, false; }
+    defer h1::close(cli);
+
+    let _ = http::step_http_reactor(reactor, lis, srv, state, 200, 2000) { ctx, ev =>
+        dispatch_test_event(ctx, ev, id_echo);
+    };
+
+    rx_buf.clear();
+    var chunk: u8[4096] = [0; 4096];
+    loop {
+        let n = h1::recv_slice(cli, chunk[..], 2000);
+        if n <= 0 { break; }
+        rx_buf.append(chunk[..n]);
+    }
+    let res, _, st = h1::parse_response_view(rx_buf[..], method == "HEAD");
+    return res, st == h1::ParseStatus.Complete;
+}
+
 fn tcp_exchange_one(
     port:       u16,
     method:     const u8[:],
@@ -534,12 +629,423 @@ fn test_legacy_sse_loopback(t: lit::T&) {
     };
 }
 
+// ---- 4. Multi-Client Lifecycle Isolation & Live Reactor SSE -----------------
+
+fn extract_echo_text(body: const u8[:], out_txt: u8[>..]&) -> bool {
+    out_txt.clear();
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(body, doc, dec);
+    guard err.len == 0 else { return false; }
+    let res_obj = json::member(root, "result");
+    let content_arr = json::member(res_obj, "content");
+    guard content_arr else { return false; }
+    json::each(content_arr) { blk =>
+        let s, ok_s = json::as_string(json::member(blk, "text"));
+        if ok_s { out_txt.append(s); }
+    };
+    return true;
+}
+
+fn test_multi_client_and_live_reactor_sse(t: lit::T&) {
+    t.run("Two Concurrent Stateful HTTP Clients Initialize & Call Tools Independently") { sub =>
+        var srv, id_echo = build_test_mcp_server(false);
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state);
+        var lis, ok_lis = h1::tcp_listen("127.0.0.1", 0, 16);
+        sub.assert_true(ok_lis, "listen multi-client port");
+        defer h1::close(lis);
+
+        var reactor = http::HttpReactor { .. };
+        sub.assert_true(http::init_http_reactor(reactor, lis), "init reactor");
+        defer http::close_http_reactor(reactor);
+
+        var rx: u8[>..] = [];
+        let init_a = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-a\",\"version\":\"1.0\"}}}";
+        let init_b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli-b\",\"version\":\"1.0\"}}}";
+
+        let ra, oka = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\n", init_a, rx,
+        );
+        sub.assert_true(oka && ra.status_code == 200, "client A initialize 200");
+        var sid_a: u8[..64] = [];
+        sid_a.append(h1::header(ra, "mcp-session-id"));
+        sub.assert_eq(sid_a.len, 32, "client A session ID");
+
+        let rb, okb = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\n", init_b, rx,
+        );
+        sub.assert_true(okb && rb.status_code == 200, "client B initialize 200 on same Server");
+        var sid_b: u8[..64] = [];
+        sid_b.append(h1::header(rb, "mcp-session-id"));
+        sub.assert_eq(sid_b.len, 32, "client B session ID");
+        sub.assert_true(sid_a[..] != sid_b[..], "distinct session IDs");
+
+        var hdr_a: u8[>..] = [];
+        hdr_a.append("Accept: application/json\r\nContent-Type: application/json\r\nMcp-Session-Id: ");
+        hdr_a.append(sid_a[..]);
+        hdr_a.append("\r\n");
+
+        var hdr_b: u8[>..] = [];
+        hdr_b.append("Accept: application/json\r\nContent-Type: application/json\r\nMcp-Session-Id: ");
+        hdr_b.append(sid_b[..]);
+        hdr_b.append("\r\n");
+
+        // Interleave notifications/initialized and tools/call across A and B
+        let inited = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+        let r_ia, ok_ia = reactor_roundtrip(reactor, lis, srv, state, id_echo, "POST", "/mcp", hdr_a[..], inited, rx);
+        sub.assert_true(ok_ia && r_ia.status_code == 202, "client A initialized -> 202");
+
+        // Before B sends notifications/initialized, B is still Initializing -> tools/call rejected
+        let call_b = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"from-b\"}}}";
+        let r_early_b, ok_eb = reactor_roundtrip(reactor, lis, srv, state, id_echo, "POST", "/mcp", hdr_b[..], call_b, rx);
+        sub.assert_true(ok_eb && r_early_b.status_code == 200, "early tools/call returns JSON-RPC error");
+        var doc_e: json::Node[>..] = [];
+        var dec_e: u8[>..]         = [];
+        let re, _ = json::parse(r_early_b.body, doc_e, dec_e);
+        var has_err = false;
+        if json::member(re, "error") { has_err = true; }
+        sub.assert_true(has_err, "client B still rejected as not ready while A is ready");
+
+        // Now initialize B and verify both A and B execute tools independently
+        let r_ib, ok_ib = reactor_roundtrip(reactor, lis, srv, state, id_echo, "POST", "/mcp", hdr_b[..], inited, rx);
+        sub.assert_true(ok_ib && r_ib.status_code == 202, "client B initialized -> 202");
+
+        let call_a = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"msg\":\"from-a\"}}}";
+        let r_ca, ok_ca = reactor_roundtrip(reactor, lis, srv, state, id_echo, "POST", "/mcp", hdr_a[..], call_a, rx);
+        var txt_a: u8[>..] = [];
+        sub.assert_true(ok_ca && extract_echo_text(r_ca.body, txt_a) && txt_a[..] == "from-a", "client A echo");
+
+        let r_cb, ok_cb = reactor_roundtrip(reactor, lis, srv, state, id_echo, "POST", "/mcp", hdr_b[..], call_b, rx);
+        var txt_b: u8[>..] = [];
+        sub.assert_true(ok_cb && extract_echo_text(r_cb.body, txt_b) && txt_b[..] == "from-b", "client B echo");
+    };
+
+    t.run("Live Open GET /sse Receives POST /messages Event via HttpReactor + Dead Peer Reclaim") { sub =>
+        var srv, id_echo = build_test_mcp_server(false);
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state);
+        var lis, ok_lis = h1::tcp_listen("127.0.0.1", 0, 16);
+        sub.assert_true(ok_lis, "listen live legacy sse port");
+        defer h1::close(lis);
+
+        var reactor = http::HttpReactor { .. };
+        sub.assert_true(http::init_http_reactor(reactor, lis), "init reactor");
+        defer http::close_http_reactor(reactor);
+
+        var cli_sse, ok_sse = send_http_req_raw(lis.port, "GET", "/sse", "Accept: text/event-stream\r\n", "");
+        sub.assert_true(ok_sse, "open GET /sse");
+        let _ = http::step_http_reactor(reactor, lis, srv, state, 200, 2000) { ctx, ev =>
+            dispatch_test_event(ctx, ev, id_echo);
+        };
+        sub.assert_eq(reactor.active_count, 1, "GET /sse socket held open in reactor");
+
+        var raw_sse: u8[>..] = [];
+        sub.assert_true(recv_http_head_and_some(cli_sse, raw_sse, 64), "received GET /sse headers + endpoint");
+        let hdr_end = find_hdr_end(raw_sse[..]);
+        sub.assert_true(hdr_end > 0, "headers complete");
+
+        var sse_body: u8[>..] = [];
+        extract_chunked_data_best_effort(raw_sse[hdr_end..], sse_body);
+        var p = http::new_sse_parser();
+        var ep_url: u8[..128] = [];
+        http::sse_feed(p, sse_body[..]) { ev =>
+            if ev.event == "endpoint" {
+                ep_url.append(ev.data);
+            }
+        };
+        sub.assert_true(ep_url.len > 20 && ep_url[..21] == "/messages?sessionId=", "live endpoint event received");
+
+        // Send POST /messages?sessionId=... while cli_sse stays open
+        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"live\",\"version\":\"1.0\"}}}";
+        var rx_post: u8[>..] = [];
+        let r_post, ok_p = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo,
+            "POST", ep_url[..], "Content-Type: application/json\r\n", init_req, rx_post,
+        );
+        sub.assert_true(ok_p && r_post.status_code == 202, "POST /messages returns 202");
+
+        // cli_sse MUST immediately receive event: message without closing
+        let prev_len = raw_sse.len;
+        sub.assert_true(recv_http_head_and_some(cli_sse, raw_sse, prev_len + 20), "live SSE message pushed to open socket");
+        extract_chunked_data_best_effort(raw_sse[hdr_end..], sse_body);
+        var p2 = http::new_sse_parser();
+        var got_msg = false;
+        http::sse_feed(p2, sse_body[..]) { ev =>
+            if ev.event == "message" && ev.data.len > 0 {
+                got_msg = true;
+            }
+        };
+        sub.assert_true(got_msg, "live event: message decoded from open GET /sse socket");
+
+        // Closing cli_sse causes reactor to reclaim the dead SSE peer socket
+        h1::close(cli_sse);
+        let _ = http::step_http_reactor(reactor, lis, srv, state, 100, 2000) { ctx, ev =>
+            dispatch_test_event(ctx, ev, id_echo);
+        };
+        sub.assert_eq(reactor.active_count, 0, "dead SSE socket reclaimed");
+    };
+
+    t.run("Live Open GET /mcp Receives Server-Pushed SSE Notifications") { sub =>
+        var srv, id_echo = build_test_mcp_server(false);
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state);
+        var lis, ok_lis = h1::tcp_listen("127.0.0.1", 0, 16);
+        sub.assert_true(ok_lis, "listen live GET /mcp port");
+        defer h1::close(lis);
+
+        var reactor = http::HttpReactor { .. };
+        sub.assert_true(http::init_http_reactor(reactor, lis), "init reactor");
+        defer http::close_http_reactor(reactor);
+
+        var rx: u8[>..] = [];
+        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sse-cli\",\"version\":\"1.0\"}}}";
+        let r_init, ok_i = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\n", init_req, rx,
+        );
+        sub.assert_true(ok_i && r_init.status_code == 200, "initialize ok");
+        var sid: u8[..64] = [];
+        sid.append(h1::header(r_init, "mcp-session-id"));
+
+        var get_hdrs: u8[>..] = [];
+        get_hdrs.append("Accept: text/event-stream\r\nMcp-Session-Id: ");
+        get_hdrs.append(sid[..]);
+        get_hdrs.append("\r\n");
+        var cli_get, ok_g = send_http_req_raw(lis.port, "GET", "/mcp", get_hdrs[..], "");
+        sub.assert_true(ok_g, "open GET /mcp");
+        defer h1::close(cli_get);
+
+        let _ = http::step_http_reactor(reactor, lis, srv, state, 200, 2000) { ctx, ev =>
+            dispatch_test_event(ctx, ev, id_echo);
+        };
+        sub.assert_eq(reactor.active_count, 1, "GET /mcp held open");
+
+        var raw_get: u8[>..] = [];
+        sub.assert_true(recv_http_head_and_some(cli_get, raw_get, 40), "received GET /mcp headers + priming");
+        let hdr_end = find_hdr_end(raw_get[..]);
+        sub.assert_true(hdr_end > 0, "GET /mcp headers complete");
+
+        // Push live notification via push_sse_notification
+        let pushed = http::push_sse_notification(
+            reactor, state, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}",
+        );
+        sub.assert_eq(pushed, 1, "1 SSE frame flushed live");
+
+        let prev_len = raw_get.len;
+        sub.assert_true(recv_http_head_and_some(cli_get, raw_get, prev_len + 20), "received live pushed notification");
+        var sse_body: u8[>..] = [];
+        extract_chunked_data_best_effort(raw_get[hdr_end..], sse_body);
+        var p = http::new_sse_parser();
+        var got_notif = false;
+        http::sse_feed(p, sse_body[..]) { ev =>
+            if ev.data.len > 0 {
+                var doc: json::Node[>..] = [];
+                var dec: u8[>..]         = [];
+                let root, jerr = json::parse(ev.data, doc, dec);
+                if jerr.len == 0 {
+                    let m_s, ok_m = json::as_string(json::member(root, "method"));
+                    if ok_m && m_s == "notifications/tools/list_changed" {
+                        got_notif = true;
+                    }
+                }
+            }
+        };
+        sub.assert_true(got_notif, "GET /mcp received live notifications/tools/list_changed");
+    };
+
+    t.run("Distinct Real Peer IPs and Proxy Header Rate Limiting over Loopback TCP") { sub =>
+        var srv, id_echo = build_test_mcp_server(true);
+        var cfg = http::HttpServerConfig {
+            trust_proxy_headers: true,
+            rate_limit:          http::RateLimitConfig { enabled: true, capacity: 1, refill_per_sec: 1 },
+            ..
+        };
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state, cfg);
+        var lis, ok_lis = h1::tcp_listen("127.0.0.1", 0, 16);
+        sub.assert_true(ok_lis, "listen proxy rl port");
+        defer h1::close(lis);
+
+        var reactor = http::HttpReactor { .. };
+        sub.assert_true(http::init_http_reactor(reactor, lis), "init reactor");
+        defer http::close_http_reactor(reactor);
+
+        var rx: u8[>..] = [];
+        let ping_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        let r1, ok1 = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\nX-Forwarded-For: 198.51.100.1, 127.0.0.1\r\n",
+            ping_req, rx,
+        );
+        sub.assert_true(ok1 && r1.status_code == 200, "IP A 1st request -> 200");
+
+        let r2, ok2 = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\nX-Forwarded-For: 198.51.100.1, 127.0.0.1\r\n",
+            ping_req, rx,
+        );
+        sub.assert_true(ok2 && r2.status_code == 429, "IP A 2nd request -> 429");
+
+        let r3, ok3 = reactor_roundtrip(
+            reactor, lis, srv, state, id_echo, "POST", "/mcp",
+            "Accept: application/json\r\nContent-Type: application/json\r\nX-Real-IP: 198.51.100.2\r\n",
+            ping_req, rx,
+        );
+        sub.assert_true(ok3 && r3.status_code == 200, "IP B request -> 200");
+    };
+}
+
+// ---- 5. Bidirectional HttpSsePump (POST /mcp -> roots/list -> 202 -> result) -
+
+fn bidir_extract_srv_req_id(sse_data: const u8[:], id_out: u8[>..]&) -> bool {
+    id_out.clear();
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..]         = [];
+    let root, err = json::parse(sse_data, doc, dec);
+    guard err.len == 0 else { return false; }
+    let m_s, ok_m = json::as_string(json::member(root, "method"));
+    guard ok_m && m_s == "roots/list" else { return false; }
+    let id_s, ok_id = json::as_string(json::member(root, "id"));
+    guard ok_id && id_s.len > 0 else { return false; }
+    id_out.append(id_s);
+    return true;
+}
+
+thread_fn bidir_roots_client_worker(port: u16) {
+    var rx: u8[>..] = [];
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"bidir\",\"version\":\"1.0\"}}}";
+    let r_init, ok_i = tcp_exchange_one(
+        port, "POST", "/mcp",
+        "Accept: application/json\r\nContent-Type: application/json\r\n", init_req, rx,
+    );
+    assert(ok_i && r_init.status_code == 200);
+    var sid: u8[..64] = [];
+    sid.append(h1::header(r_init, "mcp-session-id"));
+    assert(sid.len == 32);
+
+    var sess_hdrs: u8[>..] = [];
+    sess_hdrs.append("Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\nMcp-Session-Id: ");
+    sess_hdrs.append(sid[..]);
+    sess_hdrs.append("\r\n");
+
+    let inited = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    let r_in, ok_in = tcp_exchange_one(port, "POST", "/mcp", sess_hdrs[..], inited, rx);
+    assert(ok_in && r_in.status_code == 202);
+
+    // Send tools/call requesting roots/list over streaming POST /mcp
+    var call_hdrs: u8[>..] = [];
+    call_hdrs.append(sess_hdrs[..]);
+    call_hdrs.append("Connection: close\r\n");
+    let call_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"roots_echo\",\"arguments\":{}}}";
+    var cli, ok_c = send_http_req_raw(port, "POST", "/mcp", call_hdrs[..], call_req);
+    assert(ok_c);
+    defer h1::close(cli);
+
+    var stream_raw: u8[>..] = [];
+    assert(recv_http_head_and_some(cli, stream_raw, 40));
+    let hdr_end = find_hdr_end(stream_raw[..]);
+    assert(hdr_end > 0);
+
+    // Keep reading until we see the roots/list SSE event
+    var sse_buf:    u8[>..] = [];
+    var srv_req_id: u8[>..] = [];
+    for _ in 20 {
+        extract_chunked_data_best_effort(stream_raw[hdr_end..], sse_buf);
+        var p = http::new_sse_parser();
+        http::sse_feed(p, sse_buf[..]) { ev =>
+            if srv_req_id.len == 0 && ev.data.len > 0 {
+                let _ = bidir_extract_srv_req_id(ev.data, srv_req_id);
+            }
+        };
+        if srv_req_id.len > 0 { break; }
+        assert(recv_http_head_and_some(cli, stream_raw, stream_raw.len + 1));
+    }
+    assert(srv_req_id.len > 0);
+
+    // Reply on a second TCP connection POST /mcp carrying the JSON-RPC response for srv_req_id
+    var reply_body: u8[>..] = [];
+    reply_body.append("{\"jsonrpc\":\"2.0\",\"id\":");
+    json::format_string(reply_body, srv_req_id[..]);
+    reply_body.append(",\"result\":{\"roots\":[{\"uri\":\"file:///workspace\",\"name\":\"ws\"}]}}");
+    let r_rep, ok_rep = tcp_exchange_one(port, "POST", "/mcp", sess_hdrs[..], reply_body[..], rx);
+    assert(ok_rep && r_rep.status_code == 202);
+
+    // Read remaining SSE stream until chunk end and verify final tools/call result
+    var tail_chunk: u8[4096] = [0; 4096];
+    loop {
+        let n = h1::recv_slice(cli, tail_chunk[..], 3000);
+        if n <= 0 { break; }
+        stream_raw.append(tail_chunk[..n]);
+    }
+    let res_call, _, st_call = h1::parse_response_view(stream_raw[..], false);
+    assert(st_call == h1::ParseStatus.Complete && res_call.status_code == 200);
+    var full_sse: u8[>..] = [];
+    assert(decode_chunked_sse_payload(res_call.body, full_sse));
+
+    var p_fin = http::new_sse_parser();
+    var got_uri: u8[>..] = [];
+    http::sse_feed(p_fin, full_sse[..]) { ev =>
+        if ev.data.len > 0 {
+            let _ = extract_echo_text(ev.data, got_uri);
+        }
+    };
+    assert(got_uri[..] == "file:///workspace");
+
+    // Shut down server listener cleanly
+    let shut_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shutdown\",\"arguments\":{}}}";
+    let r_sh, ok_sh = tcp_exchange_one(port, "POST", "/mcp", sess_hdrs[..], shut_req, rx);
+    assert(ok_sh && r_sh.status_code == 200);
+}
+
+fn test_http_sse_pump_bidir(t: lit::T&) {
+    t.run("POST /mcp ctx.request_roots completes end-to-end via HttpSsePump") { sub =>
+        var cfg = server::ServerConfig { name: "bidir-http", version: "0.1.0", .. };
+        var srv = server::new_server(cfg);
+        let id_roots = srv.add_tool("roots_echo", "Request roots from client", schema::object());
+        let id_shut = srv.add_tool("shutdown", "Close server", schema::object());
+
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state);
+        var lis, ok_lis = h1::tcp_listen("127.0.0.1", 0, 16);
+        sub.assert_true(ok_lis, "listen bidir port");
+        defer h1::close(lis);
+
+        let th = thread_spawn(bidir_roots_client_worker, lis.port);
+        let handled = http::serve_http_listener(lis, srv, state, 0, 5000) { ctx, ev =>
+            match ev {
+                ToolCall call => {
+                    if call.handler_id == id_roots {
+                        var roots: types::Root[>..] = [];
+                        let rst = ctx.request_roots(roots);
+                        if rst == server::ServerReqStatus.Ok && roots.len > 0 {
+                            ctx.reply_text(roots[0].uri[..]);
+                        } else {
+                            ctx.reply_error("roots_list_failed");
+                        }
+                    } else if call.handler_id == id_shut {
+                        ctx.reply_text("bye");
+                        server::close_server(srv);
+                    }
+                },
+                _ => {},
+            }
+        };
+        sub.assert_true(thread_wait(th), "bidir client thread passed");
+        sub.assert_true(handled >= 4, "served initialize, initialized, roots_echo, shutdown");
+    };
+}
+
 fn main() {
     var runner = lit::new_runner("mcp_http Wave 2 Streamable HTTP & Legacy SSE Suite", lit::Verbosity.Verbose);
 
     lit::run_case(runner, "1. Loopback TCP Streamable HTTP (/mcp)", test_streamable_http_loopback);
     lit::run_case(runner, "2. HTTP Security (Origin 403, Bearer 401, RFC 9728, 429)", test_http_security_integration);
     lit::run_case(runner, "3. Loopback TCP Legacy HTTP+SSE (/sse + /messages)", test_legacy_sse_loopback);
+    lit::run_case(runner, "4. Multi-Client Lifecycle & Live Reactor SSE", test_multi_client_and_live_reactor_sse);
+    lit::run_case(runner, "5. Bidirectional HttpSsePump (POST /mcp -> roots/list)", test_http_sse_pump_bidir);
 
     let ok = lit::finish(runner);
     assert(ok);

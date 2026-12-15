@@ -6,6 +6,7 @@ namespace mcp_http;
 
 import std;
 import os;
+import types.protocol;
 
 const MAX_HTTP_SESSIONS:            i64 = 64;
 const MAX_SSE_REPLAY_EVENTS:        i64 = 64;
@@ -42,16 +43,20 @@ struct ReplaySlot {
 }
 
 struct HttpSession {
-    active:           bool                              = false,
-    initialized:      bool                              = false,
-    session_id:       u8[..64]                          = [],
-    protocol_version: u8[..32]                          = [],
-    created_at_ms:    i64                               = 0,
-    last_seen_ms:     i64                               = 0,
-    next_event_seq:   u64                               = 1,
-    ring_write:       i64                               = 0,
-    ring_count:       i64                               = 0,
-    ring:             ReplaySlot[MAX_SSE_REPLAY_EVENTS] = [ReplaySlot { .. }; MAX_SSE_REPLAY_EVENTS],
+    active:              bool                              = false,
+    initialized:         bool                              = false,
+    lifecycle:           mcp_types::ServerLifecycleState   = mcp_types::ServerLifecycleState.Uninitialized,
+    negotiated_version:  mcp_types::ProtocolVersion        = mcp_types::ProtocolVersion.V2025_11_25,
+    version_negotiated:  bool                              = false,
+    client_capabilities: mcp_types::ClientCapabilities     = mcp_types::ClientCapabilities { .. },
+    session_id:          u8[..64]                          = [],
+    protocol_version:    u8[..32]                          = [],
+    created_at_ms:       i64                               = 0,
+    last_seen_ms:        i64                               = 0,
+    next_event_seq:      u64                               = 1,
+    ring_write:          i64                               = 0,
+    ring_count:          i64                               = 0,
+    ring:                ReplaySlot[MAX_SSE_REPLAY_EVENTS] = [ReplaySlot { .. }; MAX_SSE_REPLAY_EVENTS],
 }
 
 // Fixed-capacity store of up to `MAX_HTTP_SESSIONS` active MCP HTTP sessions,
@@ -435,4 +440,44 @@ fn replay_after<F>(
         F(ev);
     }
     return ReplayStatus.Ok;
+}
+
+fn get_session_next_seq(store: const SessionStore&, slot: i64) -> u64 {
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return 1; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return 1; }
+    return sess.next_event_seq;
+}
+
+fn sync_session_next_seq(store: SessionStore&, slot: i64, next_seq: u64) {
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return; }
+    if next_seq > sess.next_event_seq {
+        sess.next_event_seq = next_seq;
+    }
+}
+
+// Yields all active replay events for `slot` with `seq > min_seq` in chronological order.
+fn replay_events_after_seq<F>(
+    store:   const SessionStore&,
+    slot:    i64,
+    min_seq: u64,
+) {
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return; }
+    for k in sess.ring_count {
+        let phys = replay_slot_at(sess, k);
+        guard phys >= 0 && phys < MAX_SSE_REPLAY_EVENTS else { continue; }
+        let entry .= sess.ring[phys];
+        if !entry.active || entry.seq <= min_seq { continue; }
+        let ev = ReplayEventView {
+            id:    entry.id[..],
+            event: entry.event[..],
+            data:  replay_data_slice(store, entry),
+            seq:   entry.seq,
+        };
+        F(ev);
+    }
 }

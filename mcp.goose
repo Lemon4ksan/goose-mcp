@@ -11,6 +11,7 @@ import os;
 import base64;
 
 import wire.error;
+import wire.json_util;
 import wire.jsonrpc;
 import wire.codec;
 

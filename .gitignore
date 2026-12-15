@@ -32,6 +32,7 @@ reports/
 clutch_shards/
 
 # local agent caches
+.gemini/
 .agents/rfc/
 .agents/rfc_specs/
 .agents/audit_reports/

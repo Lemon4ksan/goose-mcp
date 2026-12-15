@@ -7,6 +7,7 @@ namespace mcp_client;
 import std;
 import json;
 import wire.error;
+import wire.json_util;
 import wire.jsonrpc;
 import wire.codec;
 import schema.builder;
@@ -274,40 +275,6 @@ fn push_notification(out: Outbox&, method: const u8[:], params_json: const u8[:]
     outbox_commit(out, start);
 }
 
-const JSON_HEX: u8[16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7',
-    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
-
-fn write_json_escape(out: u8[>..]&, c: u8) {
-    if c == '"' || c == '\\' { out.push('\\'); out.push(c); return; }
-    if c == '\n' { out.append("\\n"); return; }
-    if c == '\r' { out.append("\\r"); return; }
-    if c == '\t' { out.append("\\t"); return; }
-    if c == 8 { out.append("\\b"); return; }
-    if c == 12 { out.append("\\f"); return; }
-    out.append("\\u00");
-    out.push(JSON_HEX[(c >> 4) & 15]);
-    out.push(JSON_HEX[c & 15]);
-}
-
-fn write_json_string(out: u8[>..]&, s: const u8[:]) {
-    out.push('"');
-    var start: i64 = 0;
-    for c, i in s {
-        if c >= 0x20 && c != '"' && c != '\\' { continue; }
-        if i > start && start >= 0 && i <= s.len {
-            out.append(s[start..i]);
-        }
-        start = i + 1;
-        write_json_escape(out, c);
-    }
-    if start >= 0 && start < s.len {
-        out.append(s[start..]);
-    }
-    out.push('"');
-}
-
 fn append_comma(out: u8[>..]&, first: bool&) {
     if !first { out.push(','); }
     first = false;
@@ -395,16 +362,16 @@ fn encode_client_capabilities(caps: const mcp_types::ClientCapabilities&, out: u
 
 fn encode_client_info(cfg: const ClientConfig&, out: u8[>..]&) {
     out.append("{\"name\":");
-    write_json_string(out, cfg.name);
+    mcp_wire::write_json_str(out, cfg.name);
     if cfg.title.len > 0 {
         out.append(",\"title\":");
-        write_json_string(out, cfg.title);
+        mcp_wire::write_json_str(out, cfg.title);
     }
     out.append(",\"version\":");
-    write_json_string(out, cfg.version);
+    mcp_wire::write_json_str(out, cfg.version);
     if cfg.website_url.len > 0 {
         out.append(",\"websiteUrl\":");
-        write_json_string(out, cfg.website_url);
+        mcp_wire::write_json_str(out, cfg.website_url);
     }
     out.push('}');
 }
@@ -420,7 +387,7 @@ fn build_cursor_list(
     var params: u8[>..] = [];
     if cursor.len > 0 {
         params.append("{\"cursor\":");
-        write_json_string(params, cursor);
+        mcp_wire::write_json_str(params, cursor);
         params.push('}');
     } else {
         params.append("{}");
@@ -438,7 +405,7 @@ fn build_uri_req(
     guard can_send_operational(c) && uri.len > 0 else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"uri\":");
-    write_json_string(params, uri);
+    mcp_wire::write_json_str(params, uri);
     params.push('}');
     return push_request(c, out, kind, method, params[..]);
 }
@@ -453,7 +420,7 @@ fn build_task_id_req(
     guard can_send_operational(c) && task_id.len > 0 else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"taskId\":");
-    write_json_string(params, task_id);
+    mcp_wire::write_json_str(params, task_id);
     params.push('}');
     return push_request(c, out, kind, method, params[..]);
 }
@@ -477,26 +444,26 @@ fn encode_annotations(ann: const mcp_types::Annotations&, out: u8[>..]&) {
     if ann.last_modified.len > 0 {
         append_comma(out, first);
         out.append("\"lastModified\":");
-        write_json_string(out, ann.last_modified);
+        mcp_wire::write_json_str(out, ann.last_modified);
     }
     out.push('}');
 }
 
 fn encode_embedded_resource(res: const mcp_types::EmbeddedResourceContent&, out: u8[>..]&) {
     out.append("{\"type\":\"resource\",\"resource\":{\"uri\":");
-    write_json_string(out, res.uri);
+    mcp_wire::write_json_str(out, res.uri);
     if res.mime_type.len > 0 {
         out.append(",\"mimeType\":");
-        write_json_string(out, res.mime_type);
+        mcp_wire::write_json_str(out, res.mime_type);
     }
     match res.body {
         Text t => {
             out.append(",\"text\":");
-            write_json_string(out, t.text);
+            mcp_wire::write_json_str(out, t.text);
         },
         Blob b => {
             out.append(",\"blob\":");
-            write_json_string(out, b.blob);
+            mcp_wire::write_json_str(out, b.blob);
         },
     }
     out.push('}');
@@ -509,20 +476,20 @@ fn encode_embedded_resource(res: const mcp_types::EmbeddedResourceContent&, out:
 
 fn encode_resource_link(lnk: const mcp_types::ResourceLinkContent&, out: u8[>..]&) {
     out.append("{\"type\":\"resource_link\",\"uri\":");
-    write_json_string(out, lnk.uri);
+    mcp_wire::write_json_str(out, lnk.uri);
     out.append(",\"name\":");
-    write_json_string(out, lnk.name);
+    mcp_wire::write_json_str(out, lnk.name);
     if lnk.title.len > 0 {
         out.append(",\"title\":");
-        write_json_string(out, lnk.title);
+        mcp_wire::write_json_str(out, lnk.title);
     }
     if lnk.description.len > 0 {
         out.append(",\"description\":");
-        write_json_string(out, lnk.description);
+        mcp_wire::write_json_str(out, lnk.description);
     }
     if lnk.mime_type.len > 0 {
         out.append(",\"mimeType\":");
-        write_json_string(out, lnk.mime_type);
+        mcp_wire::write_json_str(out, lnk.mime_type);
     }
     if lnk.has_size {
         out.append(",\"size\":");
@@ -544,11 +511,11 @@ fn encode_media_block(
     out:       u8[>..]&,
 ) {
     out.append("{\"type\":");
-    write_json_string(out, kind);
+    mcp_wire::write_json_str(out, kind);
     out.append(",\"data\":");
-    write_json_string(out, data);
+    mcp_wire::write_json_str(out, data);
     out.append(",\"mimeType\":");
-    write_json_string(out, mime_type);
+    mcp_wire::write_json_str(out, mime_type);
     if has_ann {
         out.append(",\"annotations\":");
         encode_annotations(ann, out);
@@ -560,7 +527,7 @@ fn encode_content_block(blk: const mcp_types::ContentBlock&, out: u8[>..]&) {
     match blk {
         Text t => {
             out.append("{\"type\":\"text\",\"text\":");
-            write_json_string(out, t.text.text);
+            mcp_wire::write_json_str(out, t.text.text);
             if t.text.has_annotations {
                 out.append(",\"annotations\":");
                 encode_annotations(t.text.annotations, out);
@@ -592,7 +559,7 @@ fn build_initialize(c: Client&, out: Outbox&) -> mcp_wire::RpcId, bool {
     }
     var params: u8[>..] = [];
     params.append("{\"protocolVersion\":");
-    write_json_string(params, mcp_types::protocol_version_str(c.config.protocol_version));
+    mcp_wire::write_json_str(params, mcp_types::protocol_version_str(c.config.protocol_version));
     params.append(",\"capabilities\":");
     encode_client_capabilities(c.config.capabilities, params);
     params.append(",\"clientInfo\":");
@@ -646,7 +613,7 @@ fn build_named_args_req(
     }
     var params: u8[>..] = [];
     params.append("{\"name\":");
-    write_json_string(params, name);
+    mcp_wire::write_json_str(params, name);
     if args_json.len > 0 {
         params.append(",\"arguments\":");
         params.append(args_json);
@@ -678,7 +645,7 @@ fn build_call_tool_task(
     }
     var params: u8[>..] = [];
     params.append("{\"name\":");
-    write_json_string(params, name);
+    mcp_wire::write_json_str(params, name);
     if args_json.len > 0 {
         params.append(",\"arguments\":");
         params.append(args_json);
@@ -749,19 +716,19 @@ fn build_complete(
     match target {
         PromptRef pr => {
             params.append("{\"type\":\"ref/prompt\",\"name\":");
-            write_json_string(params, pr.name[..]);
+            mcp_wire::write_json_str(params, pr.name[..]);
             params.push('}');
         },
         ResourceTemplateRef rr => {
             params.append("{\"type\":\"ref/resource\",\"uri\":");
-            write_json_string(params, rr.uri[..]);
+            mcp_wire::write_json_str(params, rr.uri[..]);
             params.push('}');
         },
     }
     params.append(",\"argument\":{\"name\":");
-    write_json_string(params, arg_name);
+    mcp_wire::write_json_str(params, arg_name);
     params.append(",\"value\":");
-    write_json_string(params, arg_value);
+    mcp_wire::write_json_str(params, arg_value);
     params.push('}');
     if context_args_json.len > 0 {
         params.append(",\"context\":{\"arguments\":");
@@ -777,7 +744,7 @@ fn build_set_log_level(c: Client&, out: Outbox&, level: mcp_types::LogLevel) -> 
     guard can_send_operational(c) else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"level\":");
-    write_json_string(params, mcp_types::log_level_str(level));
+    mcp_wire::write_json_str(params, mcp_types::log_level_str(level));
     params.push('}');
     return push_request(c, out, CallKind.SetLogLevel, "logging/setLevel", params[..]);
 }
@@ -818,7 +785,7 @@ fn build_progress(
     match token {
         None => { return false; },
         Int iv => { json::format_int(params, iv.val); },
-        Str sv => { write_json_string(params, sv.val[..]); },
+        Str sv => { mcp_wire::write_json_str(params, sv.val[..]); },
     }
     params.append(",\"progress\":");
     json::format_number(params, progress);
@@ -828,7 +795,7 @@ fn build_progress(
     }
     if message.len > 0 {
         params.append(",\"message\":");
-        write_json_string(params, message);
+        mcp_wire::write_json_str(params, message);
     }
     params.push('}');
     push_notification(out, "notifications/progress", params[..]);
@@ -849,7 +816,7 @@ fn build_cancelled(
     mcp_wire::format_id(params, req_id);
     if reason.len > 0 {
         params.append(",\"reason\":");
-        write_json_string(params, reason);
+        mcp_wire::write_json_str(params, reason);
     }
     params.push('}');
     push_notification(out, "notifications/cancelled", params[..]);
@@ -889,10 +856,10 @@ fn reply_roots(out: Outbox&, id: mcp_wire::RpcId, roots: const mcp_types::Root[:
     for &root, i in roots {
         if i > 0 { result.push(','); }
         result.append("{\"uri\":");
-        write_json_string(result, root.uri[..]);
+        mcp_wire::write_json_str(result, root.uri[..]);
         if root.name.len > 0 {
             result.append(",\"name\":");
-            write_json_string(result, root.name);
+            mcp_wire::write_json_str(result, root.name);
         }
         result.push('}');
     }
@@ -905,14 +872,14 @@ fn reply_roots(out: Outbox&, id: mcp_wire::RpcId, roots: const mcp_types::Root[:
 fn reply_sampling(out: Outbox&, id: mcp_wire::RpcId, res: const mcp_types::SamplingResult&) {
     var result: u8[>..] = [];
     result.append("{\"role\":");
-    write_json_string(result, mcp_types::role_str(res.role));
+    mcp_wire::write_json_str(result, mcp_types::role_str(res.role));
     result.append(",\"content\":");
     encode_content_block(res.content, result);
     result.append(",\"model\":");
-    write_json_string(result, res.model);
+    mcp_wire::write_json_str(result, res.model);
     if res.stop_reason.len > 0 {
         result.append(",\"stopReason\":");
-        write_json_string(result, res.stop_reason);
+        mcp_wire::write_json_str(result, res.stop_reason);
     }
     result.push('}');
     let start = outbox_begin(out);

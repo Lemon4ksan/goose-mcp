@@ -70,6 +70,18 @@ license-fix:
 lint:
     ruff check tools/ scripts/
 
+# Enforce static code clarity, anti-aliasing, and geometry invariants
+lint-invariants *args="":
+    python scripts/lint_invariants.py {{ args }}
+
+# Run goose-mcp microbenchmark suite
+bench:
+    goose run -O2 bench/mcp_bench.goose
+
+# Run external real-process MCP interop smoke tests
+interop *args="--all":
+    python tools/mcp_interop_smoke.py {{ args }}
+
 # Lint Markdown documentation with goosemarklint
 md-lint *paths=".":
     goosemarklint check {{ paths }}

@@ -8,6 +8,7 @@ import std;
 import json;
 import base64;
 import wire.error;
+import wire.json_util;
 import wire.jsonrpc;
 import wire.codec;
 import types.protocol;
@@ -207,7 +208,7 @@ fn reply_prompt_block<Pump>(
 ) {
     if ctx.block_count > 0 { ctx.blocks_json.push(','); }
     ctx.blocks_json.append("{\"role\":");
-    json_write_string(ctx.blocks_json, mcp_types::role_str(role));
+    mcp_wire::write_json_str(ctx.blocks_json, mcp_types::role_str(role));
     ctx.blocks_json.append(",\"content\":");
     write_content_block_json(blk, ctx.blocks_json);
     ctx.blocks_json.push('}');
@@ -246,10 +247,10 @@ fn reply_completion<Pump>(
 ) {
     ctx.comp_values_json.clear();
     ctx.comp_count = 0;
-    let limit = min(values.len, mcp_types::MAX_COMPLETION_VALUES);
-    for i in limit {
+    for v, i in values {
+        if i >= mcp_types::MAX_COMPLETION_VALUES { break; }
         if i > 0 { ctx.comp_values_json.push(','); }
-        json_write_string(ctx.comp_values_json, values[i]);
+        mcp_wire::write_json_str(ctx.comp_values_json, v);
         ctx.comp_count += 1;
     }
     ctx.comp_has_total = has_total;
@@ -262,17 +263,7 @@ fn reply_completion_result<Pump>(
     ctx: RequestCtx<Pump>&,
     res: const mcp_types::CompletionResult&,
 ) {
-    ctx.comp_values_json.clear();
-    ctx.comp_count = 0;
-    for i in res.values.len {
-        if i > 0 { ctx.comp_values_json.push(','); }
-        json_write_string(ctx.comp_values_json, res.values[i]);
-        ctx.comp_count += 1;
-    }
-    ctx.comp_has_total = res.has_total;
-    ctx.comp_total = res.total;
-    ctx.comp_has_more = res.has_more;
-    ctx.replied = true;
+    reply_completion(ctx, res.values[..], res.has_total, res.total, res.has_more);
 }
 
 fn reply_task_created<Pump>(ctx: RequestCtx<Pump>&, status_message: const u8[:] = "") {
@@ -370,54 +361,27 @@ fn ping_client<Pump>(ctx: RequestCtx<Pump>&) -> ServerReqStatus {
     return ctx_exchange_request(ctx, "ping", "", off, len);
 }
 
-fn ctx_decode_key(raw_k: const u8[:], buf: u8[..32]&) -> const u8[:] {
-    var has_bs = false;
-    for c in raw_k { if c == '\\' { has_bs = true; break; } }
-    if !has_bs { return raw_k; }
-    var tmp: u8[>..] = [];
-    let dec, ok = json::decode_string(raw_k, 0, raw_k.len, tmp);
-    guard ok && dec.len <= 32 else { return ""; }
-    buf.clear();
-    buf.append(dec);
-    return buf[..];
-}
-
-fn read_str_span_into(r: json::Reader&, scratch: u8[>..]&) -> i64, i64, bool {
-    var tmp: u8[>..] = [];
-    let s = json_read_string(r, tmp);
-    guard r.error.len == 0 else { return 0, 0, false; }
-    let off = scratch.len;
-    scratch.append(s);
-    return off, s.len, true;
-}
-
-fn span_slice(scratch: const u8[:], off: i64, len: i64) -> const u8[:] {
-    let end = off + len;
-    guard len > 0 && off >= 0 && end >= off && end <= scratch.len else { return ""; }
-    return scratch[off..end];
-}
-
 fn parse_single_root(r: json::Reader&, scratch: u8[>..]&, out_roots: mcp_types::Root[>..]&) -> bool {
-    guard json_peek(r) == '{' else { r.skip(); return false; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return false; }
     var u_off: i64 = 0;
     var u_len: i64 = 0;
     var n_off: i64 = 0;
     var n_len: i64 = 0;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = ctx_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "uri" {
-            let o, l, ok = read_str_span_into(r, scratch);
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok { u_off = o; u_len = l; }
         } else if k == "name" {
-            let o, l, ok = read_str_span_into(r, scratch);
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok { n_off = o; n_len = l; }
         } else {
             r.skip();
         }
     };
-    let uri = span_slice(scratch[..], u_off, u_len);
-    let name = span_slice(scratch[..], n_off, n_len);
+    let uri = mcp_wire::json_span_slice(scratch[..], u_off, u_len);
+    let name = mcp_wire::json_span_slice(scratch[..], n_off, n_len);
     guard r.error.len == 0 && uri.len > 0 else { return false; }
     let root, ok = mcp_types::make_root(uri, name);
     guard ok else { return false; }
@@ -431,11 +395,11 @@ fn parse_roots_result(
     out_roots: mcp_types::Root[>..]&,
 ) -> bool {
     var r = json::reader(raw);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
     var saw_roots = false;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = ctx_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "roots" {
             saw_roots = true;
             r.each_element() {
@@ -484,18 +448,18 @@ fn apply_sampling_content_member(
     sp:      SamplingContentSpans&,
 ) {
     var kb: u8[..32] = [];
-    let k = ctx_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "type" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.k_off = o; sp.k_len = l; }
     } else if k == "text" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.t_off = o; sp.t_len = l; }
     } else if k == "data" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.d_off = o; sp.d_len = l; }
     } else if k == "mimeType" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.m_off = o; sp.m_len = l; }
     } else {
         r.skip();
@@ -507,16 +471,16 @@ fn parse_sampling_content(
     scratch: u8[>..]&,
     out_blk: mcp_types::ContentBlock&,
 ) -> bool {
-    guard json_peek(r) == '{' else { r.skip(); return false; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return false; }
     var sp = SamplingContentSpans { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_sampling_content_member(r, raw_k, scratch, sp);
     };
     guard r.error.len == 0 else { return false; }
-    let kind = span_slice(scratch[..], sp.k_off, sp.k_len);
-    let text = span_slice(scratch[..], sp.t_off, sp.t_len);
-    let data = span_slice(scratch[..], sp.d_off, sp.d_len);
-    let mime = span_slice(scratch[..], sp.m_off, sp.m_len);
+    let kind = mcp_wire::json_span_slice(scratch[..], sp.k_off, sp.k_len);
+    let text = mcp_wire::json_span_slice(scratch[..], sp.t_off, sp.t_len);
+    let data = mcp_wire::json_span_slice(scratch[..], sp.d_off, sp.d_len);
+    let mime = mcp_wire::json_span_slice(scratch[..], sp.m_off, sp.m_len);
     if kind == "text" { out_blk = mcp_types::text_block(text); return true; }
     if kind == "image" { out_blk = mcp_types::image_block(data, mime); return true; }
     if kind == "audio" { out_blk = mcp_types::audio_block(data, mime); return true; }
@@ -541,19 +505,19 @@ fn apply_sampling_result_member(
     sc:      SamplingResultScan&,
 ) {
     var kb: u8[..32] = [];
-    let k = ctx_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "role" {
         var tmp: u8[>..] = [];
-        let role_s = json_read_string(r, tmp);
+        let role_s = mcp_wire::json_read_string(r, tmp);
         let parsed_r, ok_r = mcp_types::parse_role(role_s);
         if ok_r { sc.role = parsed_r; } else { r.fail("bad role"); }
     } else if k == "content" {
         sc.has_content = parse_sampling_content(r, scratch, sc.content);
     } else if k == "model" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sc.mod_off = o; sc.mod_len = l; sc.has_model = true; }
     } else if k == "stopReason" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sc.stop_off = o; sc.stop_len = l; }
     } else {
         r.skip();
@@ -566,17 +530,17 @@ fn parse_sampling_result(
     out_res: mcp_types::SamplingResult&,
 ) -> bool {
     var r = json::reader(raw);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
     var sc = SamplingResultScan { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_sampling_result_member(r, raw_k, scratch, sc);
     };
     guard r.finish() && sc.has_content && sc.has_model else { return false; }
     out_res = mcp_types::SamplingResult {
         role:        sc.role,
         content:     sc.content,
-        model:       span_slice(scratch[..], sc.mod_off, sc.mod_len),
-        stop_reason: span_slice(scratch[..], sc.stop_off, sc.stop_len),
+        model:       mcp_wire::json_span_slice(scratch[..], sc.mod_off, sc.mod_len),
+        stop_reason: mcp_wire::json_span_slice(scratch[..], sc.stop_off, sc.stop_len),
     };
     return true;
 }
@@ -618,12 +582,12 @@ fn apply_elicitation_member(
     sc:      ElicitationScan&,
 ) {
     var kb: u8[..32] = [];
-    let k = ctx_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "action" {
-        let o, l, ok = read_str_span_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sc.act_off = o; sc.act_len = l; sc.has_action = true; }
     } else if k == "content" {
-        r.peek();
+        mcp_wire::json_skip_ws(r);
         let s0 = r.pos;
         r.skip();
         if r.error.len == 0 && s0 >= 0 && r.pos >= s0 && r.pos <= r.text.len {
@@ -642,13 +606,13 @@ fn parse_elicitation_result(
     out_res: mcp_types::ElicitationResult&,
 ) -> bool {
     var r = json::reader(raw);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
     var sc = ElicitationScan { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_elicitation_member(r, raw_k, scratch, sc);
     };
     guard r.finish() && sc.has_action else { return false; }
-    let action_s = span_slice(scratch[..], sc.act_off, sc.act_len);
+    let action_s = mcp_wire::json_span_slice(scratch[..], sc.act_off, sc.act_len);
     let act, ok_act = mcp_types::parse_elicitation_action(action_s);
     guard ok_act else { return false; }
     let cs = if sc.has_content { sc.c_start } else { 0 };

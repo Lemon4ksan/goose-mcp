@@ -7,19 +7,10 @@ namespace mcp_wire;
 import std;
 import json;
 import .error;
+import .json_util;
 import .jsonrpc;
 
 // --- JSON syntax and depth validation ----------------------------------------
-
-fn skip_ws(text: const u8[:], pos: i64) -> i64 {
-    guard pos >= 0 else { return -1; }
-    var p = pos;
-    let end = text.len;
-    while p < end && (text[p] == ' ' || text[p] == '\t' || text[p] == '\n' || text[p] == '\r') {
-        p++;
-    }
-    return p;
-}
 
 inline fn scan_json_str(text: const u8[:], quote_pos: i64) -> i64 {
     let start = quote_pos + 1;
@@ -88,21 +79,21 @@ fn scan_json_atom(text: const u8[:], pos: i64) -> i64 {
 }
 
 fn scan_member_key(text: const u8[:], pos: i64) -> i64 {
-    var p = skip_ws(text, pos);
+    var p = json_skip_ws(text, pos);
     guard p >= 0 && p < text.len && text[p] == '"' else { return -1; }
     p = scan_json_str(text, p);
     guard p >= 0 else { return -1; }
-    p = skip_ws(text, p);
+    p = json_skip_ws(text, p);
     guard p >= 0 && p < text.len && text[p] == ':' else { return -1; }
-    return skip_ws(text, p + 1);
+    return json_skip_ws(text, p + 1);
 }
 
 inline fn step_close_container(text: const u8[:], pos: i64&, in_obj: bool) -> i64 {
-    let p = skip_ws(text, pos);
+    let p = json_skip_ws(text, pos);
     guard p >= 0 && p < text.len else { return -1; }
     let d = text[p];
     if d == ',' {
-        pos = skip_ws(text, p + 1);
+        pos = json_skip_ws(text, p + 1);
         return if in_obj { 2 } else { 1 };
     }
     let expect = if in_obj { '}' } else { ']' };
@@ -143,7 +134,7 @@ fn open_container(
     guard p0 >= 0 && p0 < text.len else { return -1; }
     let is_obj = text[p0] == '{';
     stack[d] = is_obj;
-    let p1 = skip_ws(text, p0 + 1);
+    let p1 = json_skip_ws(text, p0 + 1);
     guard p1 >= 0 && p1 < text.len else { return -1; }
     if text[p1] != (if is_obj { '}' } else { ']' }) {
         pos = p1;
@@ -195,7 +186,7 @@ fn validate_json_depth(text: const u8[:], max_depth: i64) -> bool, RpcErrorCode 
     var stack: bool[64] = [false; 64];
     var depth: i64      = 0;
     var member = false;
-    var pos = skip_ws(text, 0);
+    var pos = json_skip_ws(text, 0);
     loop {
         let st = step_json_value(text, pos, limit, stack, depth, member);
         guard st >= 0 else { return false, json_depth_err(st); }
@@ -205,7 +196,7 @@ fn validate_json_depth(text: const u8[:], max_depth: i64) -> bool, RpcErrorCode 
         if step == 0 { break; }
         member = step == 2;
     }
-    pos = skip_ws(text, pos);
+    pos = json_skip_ws(text, pos);
     guard pos == text.len else { return false, RpcErrorCode.ParseError; }
     return true, RpcErrorCode.ParseError;
 }
@@ -244,24 +235,6 @@ struct ErrorScan {
     has_data: bool        = false,
     data:     const u8[:] = "",
     dup:      bool        = false,
-}
-
-fn has_backslash(s: const u8[:]) -> bool {
-    for c in s {
-        if c == '\\' { return true; }
-    }
-    return false;
-}
-
-fn decode_short_key(raw_key: const u8[:], buf: u8[..32]&) -> const u8[:] {
-    if !has_backslash(raw_key) { return raw_key; }
-    guard raw_key.len <= 192 else { return ""; }
-    var tmp: u8[>..] = [];
-    let dec, ok = json::decode_string(raw_key, 0, raw_key.len, tmp);
-    guard ok && dec.len <= 32 else { return ""; }
-    buf.clear();
-    buf.append(dec);
-    return buf[..];
 }
 
 fn read_escaped_bounded_str(
@@ -385,7 +358,7 @@ fn apply_error_member(
     es:    ErrorScan&,
 ) {
     var kbuf: u8[..32] = [];
-    let k = decode_short_key(raw_k, kbuf);
+    let k = json_decode_key(raw_k, kbuf);
     if k == "code" {
         if claim_member(r, es.has_code, es.dup) { es.code, es.code_ok = read_strict_int(r); }
         return;
@@ -411,7 +384,7 @@ fn apply_error_member(
 fn read_error_object(src: const u8[:], r: json::Reader&) -> i64, const u8[:], const u8[:], bool {
     guard r.peek() == '{' else { r.skip(); return 0, "", "", false; }
     var es = ErrorScan { .. };
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         apply_error_member(src, r, raw_k, es);
     };
     guard r.error.len == 0 && !es.dup && es.has_code && es.code_ok && es.has_msg && es.msg_ok else {
@@ -474,7 +447,7 @@ fn apply_rpc_body_member(
 
 fn apply_rpc_member(src: const u8[:], r: json::Reader&, raw_k: const u8[:], s: ObjectScan&) {
     var kbuf: u8[..32] = [];
-    let k = decode_short_key(raw_k, kbuf);
+    let k = json_decode_key(raw_k, kbuf);
     if apply_rpc_head_member(r, k, s) { return; }
     if apply_rpc_body_member(src, r, k, s) { return; }
     r.skip();
@@ -527,7 +500,7 @@ fn finalize_rpc_object(s: ObjectScan) -> DecodedItem {
 fn decode_rpc_object(obj_slice: const u8[:]) -> DecodedItem {
     var s = ObjectScan { .. };
     var r = json::reader(obj_slice);
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         apply_rpc_member(obj_slice, r, raw_k, s);
     };
     guard r.finish() else {
@@ -614,7 +587,7 @@ fn decode_packet(raw: const u8[:], cfg: WireConfig, pkt: DecodedPacket&) -> bool
         let reason = if syntax_err == RpcErrorCode.InvalidRequest { "json depth exceeds max_json_depth" } else { "malformed json" };
         return fail_packet(pkt, syntax_err, reason);
     }
-    let start = skip_ws(raw, 0);
+    let start = json_skip_ws(raw, 0);
     guard start >= 0 && start < raw.len else {
         return fail_packet(pkt, RpcErrorCode.ParseError, "empty json input");
     }
@@ -629,7 +602,7 @@ fn decode_single(raw: const u8[:], cfg: WireConfig) -> RpcMessage, RpcErrorCode,
     }
     let ok_syntax, syntax_err = validate_json_depth(raw, effective_max_json_depth(cfg));
     guard ok_syntax else { return fallback, syntax_err, false; }
-    let start = skip_ws(raw, 0);
+    let start = json_skip_ws(raw, 0);
     guard start >= 0 && start < raw.len && raw[start] == '{' else {
         return fallback, RpcErrorCode.InvalidRequest, false;
     }

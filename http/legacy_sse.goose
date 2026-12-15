@@ -13,6 +13,7 @@ import .sse;
 import .session;
 import .security;
 import .streamable;
+import types.protocol;
 
 namespace h1 = wing_h1;
 
@@ -38,6 +39,13 @@ fn send_legacy_sse_replay<Io>(
         }
     };
     guard stream_ok else { return false; }
+    if state.hold_sse {
+        state.last_sse_upgraded = true;
+        state.last_sse_slot = slot;
+        let nseq = get_session_next_seq(state.sessions, slot);
+        state.last_sse_seq = if nseq > 0 { nseq - 1 } else { 0 };
+        return true;
+    }
     return send_http_chunk_end(io);
 }
 
@@ -85,6 +93,13 @@ fn handle_legacy_sse_get<Io, Verifier>(
     guard send_sse_chunk(io, "endpoint", endpoint_url[..], ep_id[..], state.config.sse_retry_ms) else {
         return false;
     }
+    if state.hold_sse {
+        state.last_sse_upgraded = true;
+        state.last_sse_slot = slot;
+        let nseq = get_session_next_seq(state.sessions, slot);
+        state.last_sse_seq = if nseq > 0 { nseq - 1 } else { 0 };
+        return true;
+    }
     return send_http_chunk_end(io);
 }
 
@@ -127,10 +142,23 @@ fn handle_legacy_sse_post<Io, Stage, Verifier, F>(
 
     mcp_server::set_now_ms(srv, now_ms);
     mcp_server::clear(state.outbox);
+    let saved, restore_srv = prepare_post_session_state(srv, state, slot, false);
     var pump = mcp_server::NoOpPump {};
     let ok_disp = mcp_server::dispatch_frame<Stage, mcp_server::NoOpPump>(
         srv, body_buf[..], stage, pump, state.outbox,
     ) { ctx, ev => F(ctx, ev); };
+    if !srv.config.stateless {
+        save_session_lifecycle(state.sessions, slot, srv);
+        if srv.lifecycle == mcp_types::ServerLifecycleState.Ready {
+            let _ = set_session_initialized(state.sessions, slot, true);
+        }
+        let _ = set_protocol_version(
+            state.sessions, slot, mcp_types::protocol_version_str(srv.negotiated_version),
+        );
+    }
+    if restore_srv && srv.lifecycle != mcp_types::ServerLifecycleState.Closed {
+        restore_server_lifecycle(srv, saved);
+    }
     guard ok_disp else {
         let _ = send_http_status(io, 500, "Server closed or aborted", true);
         return false;

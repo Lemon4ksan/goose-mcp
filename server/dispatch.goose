@@ -7,6 +7,7 @@ namespace mcp_server;
 import std;
 import json;
 import wire.error;
+import wire.json_util;
 import wire.jsonrpc;
 import wire.codec;
 import schema.emit;
@@ -64,35 +65,8 @@ enum ServerEvent {
 
 // --- JSON scanning & key decoding helpers ------------------------------------
 
-fn disp_decode_key(raw_k: const u8[:], buf: u8[..32]&) -> const u8[:] {
-    var has_bs = false;
-    for c in raw_k { if c == '\\' { has_bs = true; break; } }
-    if !has_bs { return raw_k; }
-    var tmp: u8[>..] = [];
-    let dec, ok = json::decode_string(raw_k, 0, raw_k.len, tmp);
-    guard ok && dec.len <= 32 else { return ""; }
-    buf.clear();
-    buf.append(dec);
-    return buf[..];
-}
-
-fn disp_read_str_into(r: json::Reader&, scratch: u8[>..]&) -> i64, i64, bool {
-    var tmp: u8[>..] = [];
-    let s = json_read_string(r, tmp);
-    guard r.error.len == 0 else { return 0, 0, false; }
-    let off = scratch.len;
-    scratch.append(s);
-    return off, s.len, true;
-}
-
-fn disp_span_slice(scratch: const u8[:], off: i64, len: i64) -> const u8[:] {
-    let end = off + len;
-    guard len > 0 && off >= 0 && end >= off && end <= scratch.len else { return ""; }
-    return scratch[off..end];
-}
-
 fn disp_read_span_offsets(r: json::Reader&) -> i64, i64, bool {
-    r.peek();
+    mcp_wire::json_skip_ws(r);
     let s0 = r.pos;
     r.skip();
     guard r.error.len == 0 && s0 >= 0 && r.pos >= s0 && r.pos <= r.text.len else {
@@ -102,15 +76,15 @@ fn disp_read_span_offsets(r: json::Reader&) -> i64, i64, bool {
 }
 
 fn disp_read_rpc_id(r: json::Reader&) -> mcp_wire::RpcId, bool {
-    let c = json_peek(r);
+    let c = mcp_wire::json_peek(r);
     if c == '"' {
         var scratch: u8[>..] = [];
-        let s = json_read_string(r, scratch);
+        let s = mcp_wire::json_read_string(r, scratch);
         guard r.error.len == 0 else { return mcp_wire::RpcId.None, false; }
         return mcp_wire::id_str(s);
     }
     if c == '-' || (c >= '0' && c <= '9') {
-        let v = json_read_int(r);
+        let v = mcp_wire::json_read_int(r);
         guard r.error.len == 0 else { return mcp_wire::RpcId.None, false; }
         return mcp_wire::RpcId.Int { v: v }, true;
     }
@@ -119,17 +93,17 @@ fn disp_read_rpc_id(r: json::Reader&) -> mcp_wire::RpcId, bool {
 }
 
 fn disp_read_progress_token(r: json::Reader&) -> mcp_types::ProgressToken {
-    let c = json_peek(r);
+    let c = mcp_wire::json_peek(r);
     if c == '"' {
         var scratch: u8[>..] = [];
-        let s = json_read_string(r, scratch);
+        let s = mcp_wire::json_read_string(r, scratch);
         guard r.error.len == 0 && s.len <= 128 else { return mcp_types::ProgressToken.None; }
         var buf: u8[..128] = [];
         buf.append(s);
         return mcp_types::ProgressToken.Str { val: buf };
     }
     if c == '-' || (c >= '0' && c <= '9') {
-        let v = json_read_int(r);
+        let v = mcp_wire::json_read_int(r);
         guard r.error.len == 0 else { return mcp_types::ProgressToken.None; }
         return mcp_types::ProgressToken.Int { val: v };
     }
@@ -138,11 +112,11 @@ fn disp_read_progress_token(r: json::Reader&) -> mcp_types::ProgressToken {
 }
 
 fn disp_read_meta_progress_token(r: json::Reader&) -> mcp_types::ProgressToken {
-    guard json_peek(r) == '{' else { r.skip(); return mcp_types::ProgressToken.None; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return mcp_types::ProgressToken.None; }
     var tok = mcp_types::ProgressToken.None;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "progressToken" {
             tok = disp_read_progress_token(r);
         } else {
@@ -160,12 +134,12 @@ fn apply_cursor_member(
     valid:      bool&,
 ) {
     var kb: u8[..32] = [];
-    guard disp_decode_key(raw_k, kb) == "cursor" else { r.skip(); return; }
-    let c = json_peek(r);
+    guard mcp_wire::json_decode_key(raw_k, kb) == "cursor" else { r.skip(); return; }
+    let c = mcp_wire::json_peek(r);
     if c == 'n' { r.skip(); return; }
     if c != '"' { r.skip(); valid = false; return; }
     var scratch: u8[>..] = [];
-    let s = json_read_string(r, scratch);
+    let s = mcp_wire::json_read_string(r, scratch);
     if r.error.len == 0 && s.len <= 32 {
         cursor.clear();
         cursor.append(s);
@@ -179,10 +153,10 @@ fn parse_cursor_param(params: const u8[:]) -> u8[..32], bool, bool {
     var cursor: u8[..32] = [];
     if params.len == 0 { return cursor, false, true; }
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return cursor, false, false; }
+    guard mcp_wire::json_peek(r) == '{' else { return cursor, false, false; }
     var has_cursor = false;
     var valid = true;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_cursor_member(r, raw_k, cursor, has_cursor, valid);
     };
     guard r.finish() && valid else { return cursor, false, false; }
@@ -193,10 +167,10 @@ fn parse_cursor_param(params: const u8[:]) -> u8[..32], bool, bool {
 
 fn parse_roots_cap(r: json::Reader&, caps: mcp_types::RootsCapability&) {
     caps.enabled = true;
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "listChanged" {
+        if mcp_wire::json_decode_key(raw_k, kb) == "listChanged" {
             caps.list_changed = r.read_bool();
         } else {
             r.skip();
@@ -206,10 +180,10 @@ fn parse_roots_cap(r: json::Reader&, caps: mcp_types::RootsCapability&) {
 
 fn parse_sampling_cap(r: json::Reader&, caps: mcp_types::SamplingCapability&) {
     caps.enabled = true;
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "tools" { r.skip(); caps.tools = true; }
         else if k == "context" { r.skip(); caps.context = true; }
         else { r.skip(); }
@@ -218,10 +192,10 @@ fn parse_sampling_cap(r: json::Reader&, caps: mcp_types::SamplingCapability&) {
 
 fn parse_elicitation_cap(r: json::Reader&, caps: mcp_types::ElicitationCapability&) {
     caps.enabled = true;
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "form" { r.skip(); caps.form = true; }
         else if k == "url" { r.skip(); caps.url = true; }
         else { r.skip(); }
@@ -229,10 +203,10 @@ fn parse_elicitation_cap(r: json::Reader&, caps: mcp_types::ElicitationCapabilit
 }
 
 fn parse_client_capabilities(r: json::Reader&, caps: mcp_types::ClientCapabilities&) {
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "roots" { parse_roots_cap(r, caps.roots); }
         else if k == "sampling" { parse_sampling_cap(r, caps.sampling); }
         else if k == "elicitation" { parse_elicitation_cap(r, caps.elicitation); }
@@ -259,18 +233,18 @@ fn apply_client_info_member(
     info:    ClientInfoOffsets&,
 ) {
     var kb: u8[..32] = [];
-    let k = disp_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "name" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { info.name_off = o; info.name_len = l; }
     } else if k == "title" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { info.title_off = o; info.title_len = l; }
     } else if k == "version" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { info.version_off = o; info.version_len = l; }
     } else if k == "websiteUrl" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { info.web_off = o; info.web_len = l; }
     } else {
         r.skip();
@@ -282,8 +256,8 @@ fn parse_client_info(
     scratch: u8[>..]&,
     info:    ClientInfoOffsets&,
 ) {
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_client_info_member(r, raw_k, scratch, info);
     };
 }
@@ -312,17 +286,17 @@ fn parse_initialize_params(
     guard params.len > 0 else { return false; }
     var scratch: u8[>..] = [];
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
 
     var has_ver = false;
     var cinfo = ClientInfoOffsets { .. };
 
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "protocolVersion" {
             var tmp: u8[>..] = [];
-            let vs = json_read_string(r, tmp);
+            let vs = mcp_wire::json_read_string(r, tmp);
             if r.error.len == 0 && vs.len > 0 && vs.len <= 32 {
                 ver_out.clear();
                 ver_out.append(vs);
@@ -338,10 +312,10 @@ fn parse_initialize_params(
     };
     guard r.finish() && has_ver else { return false; }
 
-    let cname = disp_span_slice(scratch[..], cinfo.name_off, cinfo.name_len);
-    let ctitle = disp_span_slice(scratch[..], cinfo.title_off, cinfo.title_len);
-    let cver = disp_span_slice(scratch[..], cinfo.version_off, cinfo.version_len);
-    let cweb = disp_span_slice(scratch[..], cinfo.web_off, cinfo.web_len);
+    let cname = mcp_wire::json_span_slice(scratch[..], cinfo.name_off, cinfo.name_len);
+    let ctitle = mcp_wire::json_span_slice(scratch[..], cinfo.title_off, cinfo.title_len);
+    let cver = mcp_wire::json_span_slice(scratch[..], cinfo.version_off, cinfo.version_len);
+    let cweb = mcp_wire::json_span_slice(scratch[..], cinfo.web_off, cinfo.web_len);
 
     let n_o, n_l = store_client_info_str(cname);
     let t_o, t_l = store_client_info_str(ctitle);
@@ -412,25 +386,25 @@ fn write_server_capabilities_json(srv: const Server&, out: u8[>..]&) {
 
 fn write_initialize_result_json(srv: const Server&, out: u8[>..]&) {
     out.append("{\"protocolVersion\":");
-    json_write_string(out, mcp_types::protocol_version_str(srv.negotiated_version));
+    mcp_wire::write_json_str(out, mcp_types::protocol_version_str(srv.negotiated_version));
     out.push(',');
     write_server_capabilities_json(srv, out);
     out.append(",\"serverInfo\":{\"name\":");
-    json_write_string(out, srv.config.name);
+    mcp_wire::write_json_str(out, srv.config.name);
     if srv.config.title.len > 0 {
         out.append(",\"title\":");
-        json_write_string(out, srv.config.title);
+        mcp_wire::write_json_str(out, srv.config.title);
     }
     out.append(",\"version\":");
-    json_write_string(out, srv.config.version);
+    mcp_wire::write_json_str(out, srv.config.version);
     if srv.config.website_url.len > 0 {
         out.append(",\"websiteUrl\":");
-        json_write_string(out, srv.config.website_url);
+        mcp_wire::write_json_str(out, srv.config.website_url);
     }
     out.push('}');
     if srv.config.instructions.len > 0 {
         out.append(",\"instructions\":");
-        json_write_string(out, srv.config.instructions);
+        mcp_wire::write_json_str(out, srv.config.instructions);
     }
     out.push('}');
 }
@@ -469,8 +443,8 @@ fn write_tool_annotations_json(ann: const StoredToolAnnotations&, out: u8[>..]&)
     var first = true;
     let t = reg_str(ann.title);
     if t.len > 0 {
-        out.append("\"title\":");
-        json_write_string(out, t);
+        mcp_wire::write_json_key(out, "title");
+        mcp_wire::write_json_str(out, t);
         first = false;
     }
     if ann.has_read_only_hint {
@@ -501,16 +475,16 @@ fn write_tool_annotations_json(ann: const StoredToolAnnotations&, out: u8[>..]&)
 
 fn write_tool_def_json(srv: const Server&, t: const ToolSlot&, out: u8[>..]&) {
     out.append("{\"name\":");
-    json_write_string(out, t.name[..]);
+    mcp_wire::write_json_str(out, t.name[..]);
     let title = reg_str(t.title);
     if title.len > 0 {
         out.append(",\"title\":");
-        json_write_string(out, title);
+        mcp_wire::write_json_str(out, title);
     }
     let desc = reg_str(t.desc);
     if desc.len > 0 {
         out.append(",\"description\":");
-        json_write_string(out, desc);
+        mcp_wire::write_json_str(out, desc);
     }
     out.append(",\"inputSchema\":");
     mcp_schema::emit_json(t.input_schema, out);
@@ -523,7 +497,7 @@ fn write_tool_def_json(srv: const Server&, t: const ToolSlot&, out: u8[>..]&) {
     }
     if mcp_types::supports_tasks(srv.negotiated_version) && t.task_support != mcp_types::TaskSupport.Forbidden {
         out.append(",\"execution\":{\"taskSupport\":");
-        json_write_string(out, mcp_types::task_support_str(t.task_support));
+        mcp_wire::write_json_str(out, mcp_types::task_support_str(t.task_support));
         out.push('}');
     }
     out.push('}');
@@ -569,15 +543,15 @@ fn handle_tools_list(
 
 fn write_resource_def_json(rdef: const ResourceSlot&, out: u8[>..]&) {
     out.append("{\"uri\":");
-    json_write_string(out, rdef.uri[..]);
+    mcp_wire::write_json_str(out, rdef.uri[..]);
     out.append(",\"name\":");
-    json_write_string(out, rdef.name[..]);
+    mcp_wire::write_json_str(out, rdef.name[..]);
     let title = reg_str(rdef.title);
     let desc = reg_str(rdef.desc);
     let mime = reg_str(rdef.mime_type);
-    if title.len > 0 { out.append(",\"title\":"); json_write_string(out, title); }
-    if desc.len > 0 { out.append(",\"description\":"); json_write_string(out, desc); }
-    if mime.len > 0 { out.append(",\"mimeType\":"); json_write_string(out, mime); }
+    if title.len > 0 { out.append(",\"title\":"); mcp_wire::write_json_str(out, title); }
+    if desc.len > 0 { out.append(",\"description\":"); mcp_wire::write_json_str(out, desc); }
+    if mime.len > 0 { out.append(",\"mimeType\":"); mcp_wire::write_json_str(out, mime); }
     if rdef.has_size { out.append(",\"size\":"); json::format_int(out, rdef.size); }
     let has_ann, ann = load_annotations(rdef.annotations);
     write_annotations_field(has_ann, ann, out);
@@ -624,15 +598,15 @@ fn handle_resources_list(
 
 fn write_resource_template_def_json(tdef: const TemplateSlot&, out: u8[>..]&) {
     out.append("{\"uriTemplate\":");
-    json_write_string(out, tdef.uri_template[..]);
+    mcp_wire::write_json_str(out, tdef.uri_template[..]);
     out.append(",\"name\":");
-    json_write_string(out, tdef.name[..]);
+    mcp_wire::write_json_str(out, tdef.name[..]);
     let title = reg_str(tdef.title);
     let desc = reg_str(tdef.desc);
     let mime = reg_str(tdef.mime_type);
-    if title.len > 0 { out.append(",\"title\":"); json_write_string(out, title); }
-    if desc.len > 0 { out.append(",\"description\":"); json_write_string(out, desc); }
-    if mime.len > 0 { out.append(",\"mimeType\":"); json_write_string(out, mime); }
+    if title.len > 0 { out.append(",\"title\":"); mcp_wire::write_json_str(out, title); }
+    if desc.len > 0 { out.append(",\"description\":"); mcp_wire::write_json_str(out, desc); }
+    if mime.len > 0 { out.append(",\"mimeType\":"); mcp_wire::write_json_str(out, mime); }
     let has_ann, ann = load_annotations(tdef.annotations);
     write_annotations_field(has_ann, ann, out);
     out.push('}');
@@ -683,21 +657,21 @@ fn handle_resource_templates_list(
 
 fn write_prompt_def_json(pdef: const PromptSlot&, out: u8[>..]&) {
     out.append("{\"name\":");
-    json_write_string(out, pdef.name[..]);
+    mcp_wire::write_json_str(out, pdef.name[..]);
     let title = reg_str(pdef.title);
     let desc = reg_str(pdef.desc);
-    if title.len > 0 { out.append(",\"title\":"); json_write_string(out, title); }
-    if desc.len > 0 { out.append(",\"description\":"); json_write_string(out, desc); }
+    if title.len > 0 { out.append(",\"title\":"); mcp_wire::write_json_str(out, title); }
+    if desc.len > 0 { out.append(",\"description\":"); mcp_wire::write_json_str(out, desc); }
     if pdef.args.len > 0 {
         out.append(",\"arguments\":[");
         for &arg, j in pdef.args {
             if j > 0 { out.push(','); }
             out.append("{\"name\":");
-            json_write_string(out, arg.name[..]);
+            mcp_wire::write_json_str(out, arg.name[..]);
             let adesc = reg_str(arg.desc);
             if adesc.len > 0 {
                 out.append(",\"description\":");
-                json_write_string(out, adesc);
+                mcp_wire::write_json_str(out, adesc);
             }
             out.append(",\"required\":");
             json::format_bool(out, arg.required);
@@ -759,15 +733,15 @@ struct ToolCallParsed {
 }
 
 fn parse_task_meta(r: json::Reader&, tp: mcp_types::TaskParams&) -> bool {
-    guard json_peek(r) == '{' else { r.skip(); return false; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return false; }
     var ok = true;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "ttl" {
-            if json_peek(r) == 'n' {
+        if mcp_wire::json_decode_key(raw_k, kb) == "ttl" {
+            if mcp_wire::json_peek(r) == 'n' {
                 r.skip();
             } else {
-                let v = json_read_int(r);
+                let v = mcp_wire::json_read_int(r);
                 if r.error.len == 0 && v >= 0 {
                     tp.has_ttl = true;
                     tp.ttl_ms = v;
@@ -803,12 +777,12 @@ fn apply_tool_call_member(
     sc:      ToolCallScan&,
 ) {
     var kb: u8[..32] = [];
-    let k = disp_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "name" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok && l > 0 { sc.n_off = o; sc.n_len = l; sc.has_name = true; }
     } else if k == "arguments" {
-        if json_peek(r) == '{' {
+        if mcp_wire::json_peek(r) == '{' {
             let s0, s1, ok_sp = disp_read_span_offsets(r);
             if ok_sp { sc.a_start = s0; sc.a_end = s1; sc.has_args = true; }
             else { sc.args_ok = false; }
@@ -831,13 +805,13 @@ fn parse_tool_call_params(params: const u8[:], scratch: u8[>..]&) -> ToolCallPar
     guard params.len > 0 else { return out, false; }
     scratch.clear();
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return out, false; }
+    guard mcp_wire::json_peek(r) == '{' else { return out, false; }
     var sc = ToolCallScan { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_tool_call_member(r, raw_k, scratch, sc);
     };
     guard r.finish() && sc.has_name && sc.args_ok && sc.task_ok else { return out, false; }
-    out.name = disp_span_slice(scratch[..], sc.n_off, sc.n_len);
+    out.name = mcp_wire::json_span_slice(scratch[..], sc.n_off, sc.n_len);
     out.has_name = true;
     out.has_task = sc.has_task;
     out.task_params = sc.task_params;
@@ -873,7 +847,7 @@ fn serialize_call_tool_result<Pump>(
 fn encode_tool_error_result(out: u8[>..]&, id: mcp_wire::RpcId, msg: const u8[:]) {
     var res: u8[>..] = [];
     res.append("{\"content\":[{\"type\":\"text\",\"text\":");
-    json_write_string(res, msg);
+    mcp_wire::write_json_str(res, msg);
     res.append("}],\"isError\":true}");
     mcp_wire::encode_result(out, id, res[..]);
 }
@@ -1034,27 +1008,27 @@ fn parse_uri_param(params: const u8[:], scratch: u8[>..]&) -> const u8[:], bool 
     guard params.len > 0 else { return "", false; }
     scratch.clear();
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return "", false; }
+    guard mcp_wire::json_peek(r) == '{' else { return "", false; }
     var u_off: i64 = 0;
     var u_len: i64 = 0;
     var has_uri = false;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "uri" {
-            let o, l, ok = disp_read_str_into(r, scratch);
+        if mcp_wire::json_decode_key(raw_k, kb) == "uri" {
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok && l > 0 { u_off = o; u_len = l; has_uri = true; }
         } else {
             r.skip();
         }
     };
     guard r.finish() && has_uri else { return "", false; }
-    return disp_span_slice(scratch[..], u_off, u_len), true;
+    return mcp_wire::json_span_slice(scratch[..], u_off, u_len), true;
 }
 
 fn encode_resource_not_found(out: u8[>..]&, id: mcp_wire::RpcId, uri: const u8[:]) {
     var data: u8[>..] = [];
     data.append("{\"uri\":");
-    json_write_string(data, uri);
+    mcp_wire::write_json_str(data, uri);
     data.push('}');
     mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.ResourceNotFound, "Resource not found", data[..]);
 }
@@ -1185,12 +1159,12 @@ fn apply_prompt_get_member(
     sc:      PromptGetScan&,
 ) {
     var kb: u8[..32] = [];
-    let k = disp_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "name" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok && l > 0 { sc.n_off = o; sc.n_len = l; sc.has_name = true; }
     } else if k == "arguments" {
-        if json_peek(r) == '{' {
+        if mcp_wire::json_peek(r) == '{' {
             let s0, s1, ok_sp = disp_read_span_offsets(r);
             if ok_sp { sc.a_start = s0; sc.a_end = s1; sc.has_args = true; }
             else { sc.args_ok = false; }
@@ -1215,9 +1189,9 @@ fn parse_prompt_get_params(
     guard params.len > 0 else { return false; }
     scratch.clear();
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
     var sc = PromptGetScan { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_prompt_get_member(r, raw_k, scratch, sc);
     };
     n_off = sc.n_off;
@@ -1256,7 +1230,7 @@ fn handle_prompts_get<Pump, F>(
         mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.InvalidParams, "Invalid prompts/get params");
         return;
     }
-    let pname = disp_span_slice(scratch[..], n_off, n_len);
+    let pname = mcp_wire::json_span_slice(scratch[..], n_off, n_len);
     if !has_args {
         a_start = 0;
         a_end = 0;
@@ -1302,7 +1276,7 @@ fn handle_prompts_get<Pump, F>(
     var first = true;
     if desc.len > 0 {
         res.append("\"description\":");
-        json_write_string(res, desc);
+        mcp_wire::write_json_str(res, desc);
         first = false;
     }
     if !first { res.push(','); }
@@ -1337,15 +1311,15 @@ fn apply_completion_ref_member(
     sp:      CompRefSpans&,
 ) {
     var kb: u8[..32] = [];
-    let k = disp_decode_key(raw_k, kb);
+    let k = mcp_wire::json_decode_key(raw_k, kb);
     if k == "type" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.rt_o = o; sp.rt_l = l; }
     } else if k == "name" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.rn_o = o; sp.rn_l = l; }
     } else if k == "uri" {
-        let o, l, ok = disp_read_str_into(r, scratch);
+        let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
         if ok { sp.ru_o = o; sp.ru_l = l; }
     } else {
         r.skip();
@@ -1353,15 +1327,15 @@ fn apply_completion_ref_member(
 }
 
 fn parse_completion_ref(r: json::Reader&, scratch: u8[>..]&, out_ref: mcp_types::CompletionRef&) -> bool {
-    guard json_peek(r) == '{' else { r.skip(); return false; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return false; }
     var sp = CompRefSpans { .. };
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         apply_completion_ref_member(r, raw_k, scratch, sp);
     };
     guard r.error.len == 0 else { return false; }
-    let rtype = disp_span_slice(scratch[..], sp.rt_o, sp.rt_l);
-    let rname = disp_span_slice(scratch[..], sp.rn_o, sp.rn_l);
-    let ruri = disp_span_slice(scratch[..], sp.ru_o, sp.ru_l);
+    let rtype = mcp_wire::json_span_slice(scratch[..], sp.rt_o, sp.rt_l);
+    let rname = mcp_wire::json_span_slice(scratch[..], sp.rn_o, sp.rn_l);
+    let ruri = mcp_wire::json_span_slice(scratch[..], sp.ru_o, sp.ru_l);
     if rtype == "ref/prompt" && rname.len > 0 {
         let ref_v, ok = mcp_types::prompt_completion_ref(rname);
         out_ref = ref_v;
@@ -1383,16 +1357,16 @@ fn parse_completion_arg(
     av_o:    i64&,
     av_l:    i64&,
 ) -> bool {
-    guard json_peek(r) == '{' else { r.skip(); return false; }
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return false; }
     var got_name = false;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "name" {
-            let o, l, ok = disp_read_str_into(r, scratch);
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok && l > 0 { an_o = o; an_l = l; got_name = true; }
         } else if k == "value" {
-            let o, l, ok = disp_read_str_into(r, scratch);
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok { av_o = o; av_l = l; }
         } else {
             r.skip();
@@ -1402,10 +1376,10 @@ fn parse_completion_arg(
 }
 
 fn parse_completion_context(r: json::Reader&, c_start: i64&, c_end: i64&, has_ctx: bool&) {
-    guard json_peek(r) == '{' else { r.skip(); return; }
-    json_each_member(r) { raw_k =>
+    guard mcp_wire::json_peek(r) == '{' else { r.skip(); return; }
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "arguments" && json_peek(r) == '{' {
+        if mcp_wire::json_decode_key(raw_k, kb) == "arguments" && mcp_wire::json_peek(r) == '{' {
             let s0, s1, ok_sp = disp_read_span_offsets(r);
             if ok_sp { c_start = s0; c_end = s1; has_ctx = true; }
         } else {
@@ -1419,7 +1393,7 @@ fn parse_complete_params(params: const u8[:], scratch: u8[>..]&) -> CompletePara
     guard params.len > 0 else { return out, false; }
     scratch.clear();
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return out, false; }
+    guard mcp_wire::json_peek(r) == '{' else { return out, false; }
     var an_o:    i64 = 0;
     var an_l:    i64 = 0;
     var av_o:    i64 = 0;
@@ -1427,9 +1401,9 @@ fn parse_complete_params(params: const u8[:], scratch: u8[>..]&) -> CompletePara
     var c_start: i64 = 0;
     var c_end:   i64 = 0;
     var has_ctx = false;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "ref" {
             out.has_ref = parse_completion_ref(r, scratch, out.target);
         } else if k == "argument" {
@@ -1441,8 +1415,8 @@ fn parse_complete_params(params: const u8[:], scratch: u8[>..]&) -> CompletePara
         }
     };
     guard r.finish() && out.has_ref && out.has_arg else { return out, false; }
-    out.arg_name = disp_span_slice(scratch[..], an_o, an_l);
-    out.arg_value = disp_span_slice(scratch[..], av_o, av_l);
+    out.arg_name = mcp_wire::json_span_slice(scratch[..], an_o, an_l);
+    out.arg_value = mcp_wire::json_span_slice(scratch[..], av_o, av_l);
     if has_ctx {
         if c_start >= 0 && c_end >= c_start && c_end <= params.len {
             out.context_args = params[c_start..c_end];
@@ -1520,16 +1494,16 @@ fn handle_logging_set_level(
     }
     var scratch: u8[>..] = [];
     var r = json::reader(params);
-    guard params.len > 0 && json_peek(r) == '{' else {
+    guard params.len > 0 && mcp_wire::json_peek(r) == '{' else {
         mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.InvalidParams, "Invalid logging/setLevel params");
         return;
     }
     var l_off: i64 = 0;
     var l_len: i64 = 0;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "level" {
-            let o, l, ok = disp_read_str_into(r, scratch);
+        if mcp_wire::json_decode_key(raw_k, kb) == "level" {
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok { l_off = o; l_len = l; }
         } else {
             r.skip();
@@ -1539,7 +1513,7 @@ fn handle_logging_set_level(
         mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.InvalidParams, "Invalid logging/setLevel params");
         return;
     }
-    let lvl_s = disp_span_slice(scratch[..], l_off, l_len);
+    let lvl_s = mcp_wire::json_span_slice(scratch[..], l_off, l_len);
     let lvl, ok_l = mcp_types::parse_log_level(lvl_s);
     guard ok_l else {
         mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.InvalidParams, "Invalid log level");
@@ -1555,12 +1529,12 @@ fn parse_task_id_param(params: const u8[:], task_id_out: u8[..64]&) -> bool {
     guard params.len > 0 else { return false; }
     var scratch: u8[>..] = [];
     var r = json::reader(params);
-    guard json_peek(r) == '{' else { return false; }
+    guard mcp_wire::json_peek(r) == '{' else { return false; }
     var ok = false;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        if disp_decode_key(raw_k, kb) == "taskId" {
-            let s = json_read_string(r, scratch);
+        if mcp_wire::json_decode_key(raw_k, kb) == "taskId" {
+            let s = mcp_wire::json_read_string(r, scratch);
             if r.error.len == 0 && s.len > 0 && s.len <= 64 {
                 task_id_out.clear();
                 task_id_out.append(s);
@@ -1780,26 +1754,26 @@ fn handle_cancelled_notification<Pump, F>(
     pump:   Pump&,
 ) {
     var r = json::reader(params);
-    guard params.len > 0 && json_peek(r) == '{' else { return; }
+    guard params.len > 0 && mcp_wire::json_peek(r) == '{' else { return; }
     var scratch: u8[>..] = [];
     var req_id = mcp_wire::RpcId.None;
     var has_id = false;
     var r_off: i64 = 0;
     var r_len: i64 = 0;
-    json_each_member(r) { raw_k =>
+    mcp_wire::json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
-        let k = disp_decode_key(raw_k, kb);
+        let k = mcp_wire::json_decode_key(raw_k, kb);
         if k == "requestId" {
             req_id, has_id = disp_read_rpc_id(r);
         } else if k == "reason" {
-            let o, l, ok = disp_read_str_into(r, scratch);
+            let o, l, ok = mcp_wire::json_read_str_span(r, scratch);
             if ok { r_off = o; r_len = l; }
         } else {
             r.skip();
         }
     };
     guard r.finish() && has_id else { return; }
-    let reason = disp_span_slice(scratch[..], r_off, r_len);
+    let reason = mcp_wire::json_span_slice(scratch[..], r_off, r_len);
     let _ = mark_request_cancelled(srv, req_id, reason);
     var ctx = RequestCtx<Pump> { .. };
     init_request_ctx(ctx, srv, RequestKind.Other, mcp_wire::RpcId.None, mcp_types::ProgressToken.None, pump);
@@ -1905,9 +1879,10 @@ fn dispatch_batch<Stage, Pump, F>(
 ) -> bool {
     var batch_out: u8[>..] = [];
     batch_out.push('[');
-    var resp_count: i64 = 0;
+    var resp_count: i64     = 0;
+    var item_out:   u8[>..] = [];
     for &item in pkt.items {
-        var item_out: u8[>..] = [];
+        item_out.clear();
         let ok_item = dispatch_decoded_item<Stage, Pump>(srv, item, stage, pump, item_out) { ctx, ev => F(ctx, ev); };
         guard ok_item else {
             return false;

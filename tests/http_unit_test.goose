@@ -8,12 +8,14 @@
 import std;
 import json;
 import os;
-import sse from "../http";
-import sse.session;
-import sse.security;
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import mcp_http from "..";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
+namespace h1 = wing_h1;
 namespace http = mcp_http;
+namespace server = mcp_server;
 
 struct CapturedSse {
     event:     u8[..64]  = [],
@@ -473,6 +475,75 @@ fn test_security_controls(t: lit::T&) {
             let vr = http::check_rate_limit(lim, ip[..], 10000 + i);
             sub.assert_true(vr.allowed, "new IP admitted under LRU eviction");
         }
+    };
+
+    t.run("TCP Peer IP Fallback and Proxy Header Resolution (X-Forwarded-For / X-Real-IP)") { sub =>
+        var ip_buf: u8[..64] = [];
+        let fb = http::get_tcp_peer_ip(-1, ip_buf);
+        sub.assert_bytes_eq(fb, "127.0.0.1", "invalid fd falls back to 127.0.0.1");
+
+        let raw_xff = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Forwarded-For: 198.51.100.7, 10.0.0.1\r\nX-Real-IP: 203.0.113.9\r\nContent-Length: 0\r\n\r\n";
+        let req_xff, _, st1 = h1::parse_request_view(raw_xff);
+        sub.assert_true(st1 == h1::ParseStatus.Complete, "parse XFF request");
+
+        var cfg_untrusted = http::HttpServerConfig { trust_proxy_headers: false, .. };
+        sub.assert_bytes_eq(
+            http::resolve_client_ip(req_xff, cfg_untrusted, "192.0.2.50"),
+            "192.0.2.50",
+            "untrusted proxy headers ignored",
+        );
+
+        var cfg_trusted = http::HttpServerConfig { trust_proxy_headers: true, .. };
+        sub.assert_bytes_eq(
+            http::resolve_client_ip(req_xff, cfg_trusted, "192.0.2.50"),
+            "198.51.100.7",
+            "trusted X-Forwarded-For picks first client IP",
+        );
+
+        let raw_xrip = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Real-IP: 203.0.113.9\r\nContent-Length: 0\r\n\r\n";
+        let req_xrip, _, st2 = h1::parse_request_view(raw_xrip);
+        sub.assert_true(st2 == h1::ParseStatus.Complete, "parse X-Real-IP request");
+        sub.assert_bytes_eq(
+            http::resolve_client_ip(req_xrip, cfg_trusted, "192.0.2.50"),
+            "203.0.113.9",
+            "trusted X-Real-IP resolved when X-Forwarded-For absent",
+        );
+
+        // Rate-limiting over MemoryStream honors trust_proxy_headers across distinct IPs
+        var srv = server::new_server("proxy-rl", "0.1.0");
+        srv.config.stateless = true;
+        var rl_cfg = http::HttpServerConfig {
+            trust_proxy_headers: true,
+            rate_limit:          http::RateLimitConfig { enabled: true, capacity: 1, refill_per_sec: 1 },
+            ..
+        };
+        var state = http::HttpServerState { .. };
+        http::init_http_state(state, rl_cfg);
+
+        let ping_a = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\nX-Forwarded-For: 198.51.100.11\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        let ping_b = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nContent-Type: application/json\r\nX-Real-IP: 198.51.100.22\r\nContent-Length: 39\r\nConnection: close\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+        var raw_out: u8[4096] = [0; 4096];
+
+        var ms_a1 = h1::MemoryStream { .. };
+        sub.assert_true(h1::feed_input(ms_a1, ping_a), "feed A1");
+        let _ = http::serve_http_connection(ms_a1, srv, state, "127.0.0.1", 1000, 1000) { _ctx, _ev => };
+        let na1 = h1::drain_output(ms_a1, raw_out[..]);
+        let ra1, _, _ = h1::parse_response_view(raw_out[..na1], false);
+        sub.assert_eq(ra1.status_code, 200, "IP A 1st req -> 200");
+
+        var ms_a2 = h1::MemoryStream { .. };
+        sub.assert_true(h1::feed_input(ms_a2, ping_a), "feed A2");
+        let _ = http::serve_http_connection(ms_a2, srv, state, "127.0.0.1", 1000, 1000) { _ctx, _ev => };
+        let na2 = h1::drain_output(ms_a2, raw_out[..]);
+        let ra2, _, _ = h1::parse_response_view(raw_out[..na2], false);
+        sub.assert_eq(ra2.status_code, 429, "IP A 2nd req -> 429");
+
+        var ms_b1 = h1::MemoryStream { .. };
+        sub.assert_true(h1::feed_input(ms_b1, ping_b), "feed B1");
+        let _ = http::serve_http_connection(ms_b1, srv, state, "127.0.0.1", 1000, 1000) { _ctx, _ev => };
+        let nb1 = h1::drain_output(ms_b1, raw_out[..]);
+        let rb1, _, _ = h1::parse_response_view(raw_out[..nb1], false);
+        sub.assert_eq(rb1.status_code, 200, "IP B independent bucket -> 200");
     };
 }
 

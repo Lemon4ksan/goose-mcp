@@ -7,6 +7,7 @@ namespace mcp_wire;
 import std;
 import json;
 import .error;
+import .json_util;
 
 let JSONRPC_VERSION = "2.0";
 let MAX_RPC_ID_BYTES:          i64 = 128;
@@ -87,42 +88,6 @@ fn id_eq(a: RpcId, b: RpcId) -> bool {
         Int ai => id_eq_int(b, ai.v),
         Str as_ => id_eq_str(b, as_.s[..]),
     }
-}
-
-fn hex_digit(n: u8) -> u8 {
-    let d = n & 15;
-    return if d < 10 { '0' + d } else { 'a' + (d - 10) };
-}
-
-fn is_plain_json_str(s: const u8[:]) -> bool {
-    for c in s {
-        if c < 0x20 || c == '"' || c == '\\' { return false; }
-    }
-    return true;
-}
-
-fn write_json_str_escaped(out: u8[>..]&, s: const u8[:]) {
-    for c in s {
-        if c >= 0x20 && c != '"' && c != '\\' { out.push(c); continue; }
-        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
-        else if c == '\n' { out.append("\\n"); }
-        else if c == '\r' { out.append("\\r"); }
-        else if c == '\t' { out.append("\\t"); }
-        else if c == 8 { out.append("\\b"); }
-        else if c == 12 { out.append("\\f"); }
-        else {
-            out.append("\\u00");
-            out.push(hex_digit(c >> 4));
-            out.push(hex_digit(c));
-        }
-    }
-}
-
-// Appends s as a quoted, RFC 8259 escaped JSON string into out.
-fn write_json_str(out: u8[>..]&, s: const u8[:]) {
-    out.push('"');
-    if is_plain_json_str(s) { out.append(s); } else { write_json_str_escaped(out, s); }
-    out.push('"');
 }
 
 // Appends id as a JSON literal into out (no-op for None).

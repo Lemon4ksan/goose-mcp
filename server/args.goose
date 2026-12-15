@@ -11,13 +11,11 @@ import json;
 // for the 2-argument `get_string` convenience API.
 var args_decode_scratch: u8[>..] = [];
 
-// Lightweight zero-BCE JSON helpers avoiding stdlib inlined bounds checks.
+// Lightweight zero-BCE JSON helpers (kept local so standalone `../server` targets compile without `wire`).
 fn json_skip_space(text: const u8[:], pos: i64) -> i64 {
     guard pos >= 0 && pos <= text.len else { return text.len; }
     for b, off in text[pos..] {
-        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
-            return pos + off;
-        }
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return pos + off; }
     }
     return text.len;
 }
@@ -37,7 +35,7 @@ fn json_scan_member_key(r: json::Reader&) -> i64, i64, bool {
         r.fail("bad string");
         return 0, 0, false;
     }
-    guard start >= 0 && end >= start && end <= r.text.len else {
+    guard start >= 0 && end >= start && end < r.text.len else {
         r.fail("bad string");
         return 0, 0, false;
     }
@@ -74,76 +72,43 @@ fn json_read_int(r: json::Reader&) -> i64 {
     return n.int;
 }
 
-fn json_read_string(r: json::Reader&, scratch: u8[>..]&) -> const u8[:] {
-    if json_peek(r) != '"' { r.fail("expected a string"); return ""; }
-    let start = r.pos + 1;
-    let end, escaped = json::scan_string(r.text, start);
-    guard start >= 0 && end >= start && end <= r.text.len else {
-        r.fail("bad string");
-        return "";
-    }
-    r.pos = end + 1;
-    if !escaped { return r.text[start..end]; }
-    let s, ok = json::decode_string(r.text, start, end, scratch);
-    if !ok {
-        r.pos = start - 1;
-        r.fail("bad escape");
-    }
-    return s;
+fn json_hex_digit(n: u8) -> u8 {
+    let d = n & 15;
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) };
 }
 
 fn json_is_plain(s: const u8[:]) -> bool {
-    for c in s {
-        if c < 0x20 || c == '"' || c == '\\' { return false; }
-    }
+    for c in s { if c < 0x20 || c == '"' || c == '\\' { return false; } }
     return true;
 }
 
-fn json_short_escape(c: u8) -> const u8[:] {
-    if c == '"' { return "\\\""; }
-    if c == '\\' { return "\\\\"; }
-    if c == '\n' { return "\\n"; }
-    if c == '\r' { return "\\r"; }
-    if c == '\t' { return "\\t"; }
-    if c == 8 { return "\\b"; }
-    if c == 12 { return "\\f"; }
-    return "";
-}
-
-fn json_write_hex_escape(out: u8[>..]&, c: u8) {
-    let hex = "0123456789abcdef";
-    let hi = ((c >> 4) & 0x0F) as i64;
-    let lo = (c & 0x0F) as i64;
-    guard hi >= 0 && hi < hex.len else { return; }
-    guard lo >= 0 && lo < hex.len else { return; }
+fn json_write_escaped_char(out: u8[>..]&, c: u8) {
+    if c == '"' || c == '\\' { out.push('\\'); out.push(c); return; }
+    if c == '\n' { out.append("\\n"); return; }
+    if c == '\r' { out.append("\\r"); return; }
+    if c == '\t' { out.append("\\t"); return; }
+    if c == 8 { out.append("\\b"); return; }
+    if c == 12 { out.append("\\f"); return; }
     out.append("\\u00");
-    out.push(hex[hi]);
-    out.push(hex[lo]);
-}
-
-fn json_write_escaped(out: u8[>..]&, s: const u8[:]) {
-    for c in s {
-        let seq = json_short_escape(c);
-        if seq.len > 0 {
-            out.append(seq);
-        } else if c < 0x20 {
-            json_write_hex_escape(out, c);
-        } else {
-            out.push(c);
-        }
-    }
+    out.push(json_hex_digit(c >> 4));
+    out.push(json_hex_digit(c));
 }
 
 fn json_write_string(out: u8[>..]&, s: const u8[:]) {
     out.push('"');
-    if json_is_plain(s) { out.append(s); } else { json_write_escaped(out, s); }
+    if json_is_plain(s) {
+        out.append(s);
+    } else {
+        for c in s {
+            if c >= 0x20 && c != '"' && c != '\\' { out.push(c); } else { json_write_escaped_char(out, c); }
+        }
+    }
     out.push('"');
 }
 
 fn json_write_key(out: u8[>..]&, key: const u8[:]) {
-    out.push('"');
-    if json_is_plain(key) { out.append(key); } else { json_write_escaped(out, key); }
-    out.append("\":");
+    json_write_string(out, key);
+    out.push(':');
 }
 
 // Lightweight read-only cursor over a JSON object slice (`arguments` in tools/call or prompts/get).
@@ -184,7 +149,7 @@ fn find_arg_span(a: const ArgsReader&, key: const u8[:]) -> i64, i64, bool {
     var found:     bool = false;
     json_each_member(r) { raw_k =>
         if !found && args_key_eq(raw_k, key) {
-            r.peek();
+            let _ = json_peek(r);
             let s0 = r.pos;
             r.skip();
             if r.error.len == 0 && s0 >= 0 && r.pos >= s0 && r.pos <= r.text.len {
