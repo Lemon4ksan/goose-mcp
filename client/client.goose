@@ -65,7 +65,7 @@ fn outbox_count(ob: const Outbox&) -> i64 {
 }
 
 fn outbox_write_u32_le(buf: u8[>..]&, off: i64, val: i64) {
-    guard off >= 0 && off + 4 <= buf.len else { return; }
+    guard off >= 0 && off <= buf.len - 4 else { return; }
     buf[off] = (val & 0xFF) as! u8;
     buf[off + 1] = ((val >> 8) & 0xFF) as! u8;
     buf[off + 2] = ((val >> 16) & 0xFF) as! u8;
@@ -73,7 +73,7 @@ fn outbox_write_u32_le(buf: u8[>..]&, off: i64, val: i64) {
 }
 
 fn outbox_read_u32_le(buf: const u8[:], off: i64) -> i64 {
-    guard off >= 0 && off + 4 <= buf.len else { return -1; }
+    guard off >= 0 && off <= buf.len - 4 else { return -1; }
     let b0: i64 = buf[off];
     let b1: i64 = buf[off + 1];
     let b2: i64 = buf[off + 2];
@@ -83,15 +83,20 @@ fn outbox_read_u32_le(buf: const u8[:], off: i64) -> i64 {
 
 fn outbox_frame(ob: const Outbox&, idx: i64) -> const u8[:] {
     guard idx >= 0 && idx < ob.count else { return ""; }
+    let buf = ob.buf[..];
     var pos: i64 = 0;
     var cur: i64 = 0;
-    while cur <= idx && pos + 4 <= ob.buf.len {
-        let flen = outbox_read_u32_le(ob.buf[..], pos);
-        guard flen >= 0 && pos + 4 + flen <= ob.buf.len else { return ""; }
+    while cur <= idx && pos <= buf.len - 4 {
+        let flen = outbox_read_u32_le(buf, pos);
+        guard pos >= 0 && pos <= buf.len - 4 else { return ""; }
+        let start = pos + 4;
+        guard flen >= 0 && start <= buf.len && flen <= buf.len - start else { return ""; }
+        let end = start + flen;
+        guard start >= 0 && end >= start && end <= buf.len else { return ""; }
         if cur == idx {
-            return ob.buf[pos + 4..pos + 4 + flen];
+            return buf[start..end];
         }
-        pos += 4 + flen;
+        pos = end;
         cur += 1;
     }
     return "";
@@ -112,7 +117,7 @@ fn outbox_begin(ob: Outbox&) -> i64 {
 }
 
 fn outbox_commit(ob: Outbox&, hdr_off: i64) {
-    guard hdr_off >= 0 && hdr_off + 4 <= ob.buf.len else { return; }
+    guard hdr_off >= 0 && hdr_off <= ob.buf.len - 4 else { return; }
     let flen = ob.buf.len - (hdr_off + 4);
     outbox_write_u32_le(ob.buf, hdr_off, flen);
     ob.count += 1;
@@ -185,7 +190,8 @@ fn client_pending_count(c: const Client&) -> i64 {
 fn client_close(c: Client&) {
     c.state = mcp_types::ClientLifecycleState.Closed;
     for i in 64 {
-        c.pending[i].active = false;
+        let slot .= c.pending[i];
+        slot = PendingCall { .. };
     }
     c.pending_count = 0;
 }
@@ -201,8 +207,9 @@ fn alloc_req_id(c: Client&) -> mcp_wire::RpcId {
 fn register_pending(c: Client&, id: mcp_wire::RpcId, kind: CallKind, is_task_call: bool = false) -> bool {
     guard c.pending_count < MAX_PENDING_CALLS else { return false; }
     for i in 64 {
-        if !c.pending[i].active {
-            c.pending[i] = PendingCall {
+        let slot .= c.pending[i];
+        if !slot.active {
+            slot = PendingCall {
                 active:       true,
                 id:           id,
                 kind:         kind,
@@ -218,9 +225,10 @@ fn register_pending(c: Client&, id: mcp_wire::RpcId, kind: CallKind, is_task_cal
 // Removes and returns the PendingCall matching id if present.
 fn take_pending(c: Client&, id: mcp_wire::RpcId) -> PendingCall, bool {
     for i in 64 {
-        if c.pending[i].active && mcp_wire::id_eq(c.pending[i].id, id) {
-            let entry = c.pending[i];
-            c.pending[i].active = false;
+        let slot .= c.pending[i];
+        if slot.active && mcp_wire::id_eq(slot.id, id) {
+            let entry = copy(slot);
+            slot = PendingCall { .. };
             if c.pending_count > 0 { c.pending_count -= 1; }
             return entry, true;
         }
@@ -264,6 +272,40 @@ fn push_notification(out: Outbox&, method: const u8[:], params_json: const u8[:]
     let start = outbox_begin(out);
     mcp_wire::encode_notification(out.buf, method, params_json);
     outbox_commit(out, start);
+}
+
+const JSON_HEX: u8[16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+];
+
+fn write_json_escape(out: u8[>..]&, c: u8) {
+    if c == '"' || c == '\\' { out.push('\\'); out.push(c); return; }
+    if c == '\n' { out.append("\\n"); return; }
+    if c == '\r' { out.append("\\r"); return; }
+    if c == '\t' { out.append("\\t"); return; }
+    if c == 8 { out.append("\\b"); return; }
+    if c == 12 { out.append("\\f"); return; }
+    out.append("\\u00");
+    out.push(JSON_HEX[(c >> 4) & 15]);
+    out.push(JSON_HEX[c & 15]);
+}
+
+fn write_json_string(out: u8[>..]&, s: const u8[:]) {
+    out.push('"');
+    var start: i64 = 0;
+    for c, i in s {
+        if c >= 0x20 && c != '"' && c != '\\' { continue; }
+        if i > start && start >= 0 && i <= s.len {
+            out.append(s[start..i]);
+        }
+        start = i + 1;
+        write_json_escape(out, c);
+    }
+    if start >= 0 && start < s.len {
+        out.append(s[start..]);
+    }
+    out.push('"');
 }
 
 fn append_comma(out: u8[>..]&, first: bool&) {
@@ -353,16 +395,16 @@ fn encode_client_capabilities(caps: const mcp_types::ClientCapabilities&, out: u
 
 fn encode_client_info(cfg: const ClientConfig&, out: u8[>..]&) {
     out.append("{\"name\":");
-    json::format_string(out, cfg.name);
+    write_json_string(out, cfg.name);
     if cfg.title.len > 0 {
         out.append(",\"title\":");
-        json::format_string(out, cfg.title);
+        write_json_string(out, cfg.title);
     }
     out.append(",\"version\":");
-    json::format_string(out, cfg.version);
+    write_json_string(out, cfg.version);
     if cfg.website_url.len > 0 {
         out.append(",\"websiteUrl\":");
-        json::format_string(out, cfg.website_url);
+        write_json_string(out, cfg.website_url);
     }
     out.push('}');
 }
@@ -378,7 +420,7 @@ fn build_cursor_list(
     var params: u8[>..] = [];
     if cursor.len > 0 {
         params.append("{\"cursor\":");
-        json::format_string(params, cursor);
+        write_json_string(params, cursor);
         params.push('}');
     } else {
         params.append("{}");
@@ -396,7 +438,7 @@ fn build_uri_req(
     guard can_send_operational(c) && uri.len > 0 else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"uri\":");
-    json::format_string(params, uri);
+    write_json_string(params, uri);
     params.push('}');
     return push_request(c, out, kind, method, params[..]);
 }
@@ -411,7 +453,7 @@ fn build_task_id_req(
     guard can_send_operational(c) && task_id.len > 0 else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"taskId\":");
-    json::format_string(params, task_id);
+    write_json_string(params, task_id);
     params.push('}');
     return push_request(c, out, kind, method, params[..]);
 }
@@ -435,26 +477,26 @@ fn encode_annotations(ann: const mcp_types::Annotations&, out: u8[>..]&) {
     if ann.last_modified.len > 0 {
         append_comma(out, first);
         out.append("\"lastModified\":");
-        json::format_string(out, ann.last_modified);
+        write_json_string(out, ann.last_modified);
     }
     out.push('}');
 }
 
 fn encode_embedded_resource(res: const mcp_types::EmbeddedResourceContent&, out: u8[>..]&) {
     out.append("{\"type\":\"resource\",\"resource\":{\"uri\":");
-    json::format_string(out, res.uri);
+    write_json_string(out, res.uri);
     if res.mime_type.len > 0 {
         out.append(",\"mimeType\":");
-        json::format_string(out, res.mime_type);
+        write_json_string(out, res.mime_type);
     }
     match res.body {
         Text t => {
             out.append(",\"text\":");
-            json::format_string(out, t.text);
+            write_json_string(out, t.text);
         },
         Blob b => {
             out.append(",\"blob\":");
-            json::format_string(out, b.blob);
+            write_json_string(out, b.blob);
         },
     }
     out.push('}');
@@ -467,20 +509,20 @@ fn encode_embedded_resource(res: const mcp_types::EmbeddedResourceContent&, out:
 
 fn encode_resource_link(lnk: const mcp_types::ResourceLinkContent&, out: u8[>..]&) {
     out.append("{\"type\":\"resource_link\",\"uri\":");
-    json::format_string(out, lnk.uri);
+    write_json_string(out, lnk.uri);
     out.append(",\"name\":");
-    json::format_string(out, lnk.name);
+    write_json_string(out, lnk.name);
     if lnk.title.len > 0 {
         out.append(",\"title\":");
-        json::format_string(out, lnk.title);
+        write_json_string(out, lnk.title);
     }
     if lnk.description.len > 0 {
         out.append(",\"description\":");
-        json::format_string(out, lnk.description);
+        write_json_string(out, lnk.description);
     }
     if lnk.mime_type.len > 0 {
         out.append(",\"mimeType\":");
-        json::format_string(out, lnk.mime_type);
+        write_json_string(out, lnk.mime_type);
     }
     if lnk.has_size {
         out.append(",\"size\":");
@@ -493,11 +535,32 @@ fn encode_resource_link(lnk: const mcp_types::ResourceLinkContent&, out: u8[>..]
     out.push('}');
 }
 
+fn encode_media_block(
+    kind:      const u8[:],
+    data:      const u8[:],
+    mime_type: const u8[:],
+    has_ann:   bool,
+    ann:       const mcp_types::Annotations&,
+    out:       u8[>..]&,
+) {
+    out.append("{\"type\":");
+    write_json_string(out, kind);
+    out.append(",\"data\":");
+    write_json_string(out, data);
+    out.append(",\"mimeType\":");
+    write_json_string(out, mime_type);
+    if has_ann {
+        out.append(",\"annotations\":");
+        encode_annotations(ann, out);
+    }
+    out.push('}');
+}
+
 fn encode_content_block(blk: const mcp_types::ContentBlock&, out: u8[>..]&) {
     match blk {
         Text t => {
             out.append("{\"type\":\"text\",\"text\":");
-            json::format_string(out, t.text.text);
+            write_json_string(out, t.text.text);
             if t.text.has_annotations {
                 out.append(",\"annotations\":");
                 encode_annotations(t.text.annotations, out);
@@ -505,26 +568,10 @@ fn encode_content_block(blk: const mcp_types::ContentBlock&, out: u8[>..]&) {
             out.push('}');
         },
         Image img => {
-            out.append("{\"type\":\"image\",\"data\":");
-            json::format_string(out, img.image.data);
-            out.append(",\"mimeType\":");
-            json::format_string(out, img.image.mime_type);
-            if img.image.has_annotations {
-                out.append(",\"annotations\":");
-                encode_annotations(img.image.annotations, out);
-            }
-            out.push('}');
+            encode_media_block("image", img.image.data, img.image.mime_type, img.image.has_annotations, img.image.annotations, out);
         },
         Audio aud => {
-            out.append("{\"type\":\"audio\",\"data\":");
-            json::format_string(out, aud.audio.data);
-            out.append(",\"mimeType\":");
-            json::format_string(out, aud.audio.mime_type);
-            if aud.audio.has_annotations {
-                out.append(",\"annotations\":");
-                encode_annotations(aud.audio.annotations, out);
-            }
-            out.push('}');
+            encode_media_block("audio", aud.audio.data, aud.audio.mime_type, aud.audio.has_annotations, aud.audio.annotations, out);
         },
         ResourceLink lnk => { encode_resource_link(lnk.link, out); },
         EmbeddedResource res => { encode_embedded_resource(res.resource, out); },
@@ -545,7 +592,7 @@ fn build_initialize(c: Client&, out: Outbox&) -> mcp_wire::RpcId, bool {
     }
     var params: u8[>..] = [];
     params.append("{\"protocolVersion\":");
-    json::format_string(params, mcp_types::protocol_version_str(c.config.protocol_version));
+    write_json_string(params, mcp_types::protocol_version_str(c.config.protocol_version));
     params.append(",\"capabilities\":");
     encode_client_capabilities(c.config.capabilities, params);
     params.append(",\"clientInfo\":");
@@ -586,6 +633,28 @@ fn build_list_tools(c: Client&, out: Outbox&, cursor: const u8[:] = "") -> mcp_w
     return build_cursor_list(c, out, CallKind.ListTools, "tools/list", cursor);
 }
 
+fn build_named_args_req(
+    c:         Client&,
+    out:       Outbox&,
+    kind:      CallKind,
+    method:    const u8[:],
+    name:      const u8[:],
+    args_json: const u8[:],
+) -> mcp_wire::RpcId, bool {
+    guard can_send_operational(c) && name.len > 0 else {
+        return mcp_wire::RpcId.None, false;
+    }
+    var params: u8[>..] = [];
+    params.append("{\"name\":");
+    write_json_string(params, name);
+    if args_json.len > 0 {
+        params.append(",\"arguments\":");
+        params.append(args_json);
+    }
+    params.push('}');
+    return push_request(c, out, kind, method, params[..]);
+}
+
 // Enqueues `tools/call` with optional JSON arguments object.
 fn build_call_tool(
     c:         Client&,
@@ -593,18 +662,7 @@ fn build_call_tool(
     name:      const u8[:],
     args_json: const u8[:] = "{}",
 ) -> mcp_wire::RpcId, bool {
-    guard can_send_operational(c) && name.len > 0 else {
-        return mcp_wire::RpcId.None, false;
-    }
-    var params: u8[>..] = [];
-    params.append("{\"name\":");
-    json::format_string(params, name);
-    if args_json.len > 0 {
-        params.append(",\"arguments\":");
-        params.append(args_json);
-    }
-    params.push('}');
-    return push_request(c, out, CallKind.CallTool, "tools/call", params[..]);
+    return build_named_args_req(c, out, CallKind.CallTool, "tools/call", name, args_json);
 }
 
 // Enqueues a task-augmented `tools/call` (`2025-11-25`).
@@ -620,7 +678,7 @@ fn build_call_tool_task(
     }
     var params: u8[>..] = [];
     params.append("{\"name\":");
-    json::format_string(params, name);
+    write_json_string(params, name);
     if args_json.len > 0 {
         params.append(",\"arguments\":");
         params.append(args_json);
@@ -671,18 +729,7 @@ fn build_get_prompt(
     name:      const u8[:],
     args_json: const u8[:] = "",
 ) -> mcp_wire::RpcId, bool {
-    guard can_send_operational(c) && name.len > 0 else {
-        return mcp_wire::RpcId.None, false;
-    }
-    var params: u8[>..] = [];
-    params.append("{\"name\":");
-    json::format_string(params, name);
-    if args_json.len > 0 {
-        params.append(",\"arguments\":");
-        params.append(args_json);
-    }
-    params.push('}');
-    return push_request(c, out, CallKind.GetPrompt, "prompts/get", params[..]);
+    return build_named_args_req(c, out, CallKind.GetPrompt, "prompts/get", name, args_json);
 }
 
 // Enqueues `completion/complete` for a prompt or resource template argument.
@@ -702,19 +749,19 @@ fn build_complete(
     match target {
         PromptRef pr => {
             params.append("{\"type\":\"ref/prompt\",\"name\":");
-            json::format_string(params, pr.name[..]);
+            write_json_string(params, pr.name[..]);
             params.push('}');
         },
         ResourceTemplateRef rr => {
             params.append("{\"type\":\"ref/resource\",\"uri\":");
-            json::format_string(params, rr.uri[..]);
+            write_json_string(params, rr.uri[..]);
             params.push('}');
         },
     }
     params.append(",\"argument\":{\"name\":");
-    json::format_string(params, arg_name);
+    write_json_string(params, arg_name);
     params.append(",\"value\":");
-    json::format_string(params, arg_value);
+    write_json_string(params, arg_value);
     params.push('}');
     if context_args_json.len > 0 {
         params.append(",\"context\":{\"arguments\":");
@@ -730,7 +777,7 @@ fn build_set_log_level(c: Client&, out: Outbox&, level: mcp_types::LogLevel) -> 
     guard can_send_operational(c) else { return mcp_wire::RpcId.None, false; }
     var params: u8[>..] = [];
     params.append("{\"level\":");
-    json::format_string(params, mcp_types::log_level_str(level));
+    write_json_string(params, mcp_types::log_level_str(level));
     params.push('}');
     return push_request(c, out, CallKind.SetLogLevel, "logging/setLevel", params[..]);
 }
@@ -771,7 +818,7 @@ fn build_progress(
     match token {
         None => { return false; },
         Int iv => { json::format_int(params, iv.val); },
-        Str sv => { json::format_string(params, sv.val[..]); },
+        Str sv => { write_json_string(params, sv.val[..]); },
     }
     params.append(",\"progress\":");
     json::format_number(params, progress);
@@ -781,7 +828,7 @@ fn build_progress(
     }
     if message.len > 0 {
         params.append(",\"message\":");
-        json::format_string(params, message);
+        write_json_string(params, message);
     }
     params.push('}');
     push_notification(out, "notifications/progress", params[..]);
@@ -802,7 +849,7 @@ fn build_cancelled(
     mcp_wire::format_id(params, req_id);
     if reason.len > 0 {
         params.append(",\"reason\":");
-        json::format_string(params, reason);
+        write_json_string(params, reason);
     }
     params.push('}');
     push_notification(out, "notifications/cancelled", params[..]);
@@ -839,13 +886,13 @@ fn reply_ping(out: Outbox&, id: mcp_wire::RpcId) {
 fn reply_roots(out: Outbox&, id: mcp_wire::RpcId, roots: const mcp_types::Root[:]) {
     var result: u8[>..] = [];
     result.append("{\"roots\":[");
-    for i in roots.len {
+    for &root, i in roots {
         if i > 0 { result.push(','); }
         result.append("{\"uri\":");
-        json::format_string(result, roots[i].uri[..]);
-        if roots[i].name.len > 0 {
+        write_json_string(result, root.uri[..]);
+        if root.name.len > 0 {
             result.append(",\"name\":");
-            json::format_string(result, roots[i].name);
+            write_json_string(result, root.name);
         }
         result.push('}');
     }
@@ -858,14 +905,14 @@ fn reply_roots(out: Outbox&, id: mcp_wire::RpcId, roots: const mcp_types::Root[:
 fn reply_sampling(out: Outbox&, id: mcp_wire::RpcId, res: const mcp_types::SamplingResult&) {
     var result: u8[>..] = [];
     result.append("{\"role\":");
-    json::format_string(result, mcp_types::role_str(res.role));
+    write_json_string(result, mcp_types::role_str(res.role));
     result.append(",\"content\":");
     encode_content_block(res.content, result);
     result.append(",\"model\":");
-    json::format_string(result, res.model);
+    write_json_string(result, res.model);
     if res.stop_reason.len > 0 {
         result.append(",\"stopReason\":");
-        json::format_string(result, res.stop_reason);
+        write_json_string(result, res.stop_reason);
     }
     result.push('}');
     let start = outbox_begin(out);

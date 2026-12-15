@@ -103,11 +103,13 @@ fn sse_clean_token_len(s: const u8[:]) -> i64 {
 }
 
 fn sse_find_eol(data: const u8[:], start: i64) -> i64 {
-    var i = start;
-    while i < data.len && data[i] != '\r' && data[i] != '\n' {
-        i += 1;
+    guard start >= 0 && start <= data.len else { return data.len; }
+    for i in start..data.len {
+        if data[i] == '\r' || data[i] == '\n' {
+            return i;
+        }
     }
-    return i;
+    return data.len;
 }
 
 fn sse_write_data_line<B>(out: B&, line: const u8[:]) -> bool {
@@ -205,7 +207,7 @@ fn new_sse_parser(max_data_bytes: i64 = SSE_DEFAULT_MAX_DATA) -> SseParser {
 
 fn sse_parse_retry_u32(raw: const u8[:]) -> u32, bool {
     guard raw.len > 0 else { return 0, false; }
-    var val: u64 = 0;
+    var val: i64 = 0;
     for b in raw {
         guard b >= '0' && b <= '9' else { return 0, false; }
         val = val * 10 + (b - '0');
@@ -241,34 +243,18 @@ fn sse_dispatch_event<F>(p: SseParser&) {
     if p.has_pending_id && !p.pending_id_invalid {
         let _ = sse_try_set(p.last_event_id, p.pending_id[..]);
     }
-    p.pending_id.clear();
-    p.has_pending_id = false;
-    p.pending_id_invalid = false;
-
-    if p.overflowed || !p.has_data {
-        p.cur_event.clear();
-        p.cur_data.clear();
-        p.has_data = false;
-        p.has_pending_retry = false;
-        p.overflowed = false;
-        return;
+    if !p.overflowed && p.has_data {
+        let ev_type = if p.cur_event.len > 0 { p.cur_event[..] } else { "message" };
+        let ev = SseEventView {
+            event:     ev_type,
+            data:      p.cur_data[..],
+            id:        p.last_event_id[..],
+            retry_ms:  if p.has_pending_retry { p.retry_ms } else { 0 },
+            has_retry: p.has_pending_retry,
+        };
+        F(ev);
     }
-
-    let ev_type = if p.cur_event.len > 0 { p.cur_event[..] } else { "message" };
-    let ev = SseEventView {
-        event:     ev_type,
-        data:      p.cur_data[..],
-        id:        p.last_event_id[..],
-        retry_ms:  if p.has_pending_retry { p.retry_ms } else { 0 },
-        has_retry: p.has_pending_retry,
-    };
-    F(ev);
-
-    p.cur_event.clear();
-    p.cur_data.clear();
-    p.has_data = false;
-    p.has_pending_retry = false;
-    p.overflowed = false;
+    sse_reset_event_state(p);
 }
 
 fn sse_begin_data_line(p: SseParser&) {

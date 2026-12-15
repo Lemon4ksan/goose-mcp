@@ -86,7 +86,9 @@ fn generate_session_id(out: u8[..64]&) -> bool {
     for b in raw {
         let hi = ((b >> 4) & 0x0F) as i64;
         let lo = (b & 0x0F) as i64;
-        guard hi >= 0 && hi < 16 && lo >= 0 && lo < 16 else { return false; }
+        guard hi >= 0 && hi < HEX_LOWER_DIGITS.len && lo >= 0 && lo < HEX_LOWER_DIGITS.len else {
+            return false;
+        }
         out.push(HEX_LOWER_DIGITS[hi]);
         out.push(HEX_LOWER_DIGITS[lo]);
     }
@@ -110,8 +112,8 @@ fn session_set_buf64(dst: u8[..64]&, src: const u8[:]) -> bool {
 // ---- Session Lifecycle ------------------------------------------------------
 
 fn find_free_session_slot(store: const SessionStore&) -> i64 {
-    for i in MAX_HTTP_SESSIONS {
-        if !store.sessions[i].active {
+    for &sess, i in store.sessions {
+        if !sess.active {
             return i;
         }
     }
@@ -119,30 +121,13 @@ fn find_free_session_slot(store: const SessionStore&) -> i64 {
 }
 
 fn reset_session_slot(sess: HttpSession&) {
-    sess.active = false;
-    sess.initialized = false;
-    sess.session_id.clear();
-    sess.protocol_version.clear();
-    sess.created_at_ms = 0;
-    sess.last_seen_ms = 0;
-    sess.next_event_seq = 1;
-    sess.ring_write = 0;
-    sess.ring_count = 0;
-    for i in MAX_SSE_REPLAY_EVENTS {
-        sess.ring[i].active = false;
-        sess.ring[i].seq = 0;
-        sess.ring[i].id.clear();
-        sess.ring[i].event.clear();
-        sess.ring[i].data_off = 0;
-        sess.ring[i].data_len = 0;
-    }
+    sess = HttpSession { .. };
 }
 
 // Looks up an active session slot by `session_id`.
 fn find_session(store: const SessionStore&, session_id: const u8[:]) -> i64, bool {
     guard is_valid_session_id(session_id) else { return -1, false; }
-    for i in MAX_HTTP_SESSIONS {
-        let sess .= store.sessions[i];
+    for &sess, i in store.sessions {
         if sess.active && sess.session_id[..] == session_id {
             return i, true;
         }
@@ -180,45 +165,58 @@ fn create_session(
 }
 
 fn get_session_id(store: const SessionStore&, slot: i64) -> const u8[:] {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return ""; }
-    return store.sessions[slot].session_id[..];
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return ""; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return ""; }
+    return sess.session_id[..];
 }
 
 fn get_protocol_version(store: const SessionStore&, slot: i64) -> const u8[:] {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return ""; }
-    return store.sessions[slot].protocol_version[..];
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return ""; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return ""; }
+    return sess.protocol_version[..];
 }
 
 fn set_protocol_version(store: SessionStore&, slot: i64, protocol_version: const u8[:]) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    return session_set_buf(store.sessions[slot].protocol_version, protocol_version);
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    return session_set_buf(sess.protocol_version, protocol_version);
 }
 
 fn is_session_initialized(store: const SessionStore&, slot: i64) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    return store.sessions[slot].initialized;
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    return sess.initialized;
 }
 
 fn set_session_initialized(store: SessionStore&, slot: i64, initialized: bool = true) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    store.sessions[slot].initialized = initialized;
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    sess.initialized = initialized;
     return true;
 }
 
 fn touch_session(store: SessionStore&, slot: i64, now_ms: i64) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    if now_ms > store.sessions[slot].last_seen_ms {
-        store.sessions[slot].last_seen_ms = now_ms;
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    if now_ms > sess.last_seen_ms {
+        sess.last_seen_ms = now_ms;
     }
     return true;
 }
 
 fn close_session_slot(store: SessionStore&, slot: i64) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
     let sess .= store.sessions[slot];
-    for i in MAX_SSE_REPLAY_EVENTS {
-        if sess.ring[i].active {
-            store.arena_dead_bytes += sess.ring[i].data_len;
+    guard sess.active else { return false; }
+    for &r in sess.ring {
+        if r.active {
+            store.arena_dead_bytes += r.data_len;
         }
     }
     reset_session_slot(sess);
@@ -266,12 +264,11 @@ fn compact_session_replay_slots(
     old_arena: const u8[:],
     compacted: u8[>..]&,
 ) {
-    for r in MAX_SSE_REPLAY_EVENTS {
-        let slot .= sess.ring[r];
+    for &slot in sess.ring {
         if !slot.active || slot.data_len <= 0 { continue; }
         let old_off = slot.data_off;
         let old_end = old_off + slot.data_len;
-        if old_off >= 0 && old_end <= old_arena.len {
+        if old_off >= 0 && old_off <= old_end && old_end <= old_arena.len {
             let new_off = compacted.len;
             compacted.append(old_arena[old_off..old_end]);
             slot.data_off = new_off;
@@ -288,8 +285,7 @@ fn compact_replay_arena_if_needed(store: SessionStore&) {
         return;
     }
     var compacted: u8[>..] = [];
-    for s in MAX_HTTP_SESSIONS {
-        let sess .= store.sessions[s];
+    for &sess in store.sessions {
         if sess.active {
             compact_session_replay_slots(sess, store.arena[..], compacted);
         }
@@ -356,9 +352,11 @@ fn push_replay_event(
     data:       const u8[:],
     out_id:     u8[..64]&,
 ) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    let seq = store.sessions[slot].next_event_seq;
-    store.sessions[slot].next_event_seq += 1;
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    let seq = sess.next_event_seq;
+    sess.next_event_seq += 1;
     out_id.clear();
     format(out_id, seq);
     return store_replay_entry(store, slot, seq, out_id[..], event_type, data);
@@ -372,9 +370,11 @@ fn push_replay_event_with_id(
     event_type: const u8[:],
     data:       const u8[:],
 ) -> bool {
-    guard slot >= 0 && slot < MAX_HTTP_SESSIONS && store.sessions[slot].active else { return false; }
-    let seq = store.sessions[slot].next_event_seq;
-    store.sessions[slot].next_event_seq += 1;
+    guard slot >= 0 && slot < MAX_HTTP_SESSIONS else { return false; }
+    let sess .= store.sessions[slot];
+    guard sess.active else { return false; }
+    let seq = sess.next_event_seq;
+    sess.next_event_seq += 1;
     return store_replay_entry(store, slot, seq, event_id, event_type, data);
 }
 
@@ -386,7 +386,7 @@ fn replay_slot_at(sess: const HttpSession&, logical_idx: i64) -> i64 {
 fn replay_data_slice(store: const SessionStore&, entry: const ReplaySlot&) -> const u8[:] {
     let off = entry.data_off;
     let end = off + entry.data_len;
-    guard off >= 0 && entry.data_len >= 0 && end <= store.arena.len else { return ""; }
+    guard off >= 0 && off <= end && end <= store.arena.len else { return ""; }
     return store.arena[off..end];
 }
 

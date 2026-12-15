@@ -22,15 +22,23 @@ const HTTP_STATUS_RATE_LIMITED: u16 = 429;
 // ---- Shared String & Buffer Helpers -----------------------------------------
 
 fn sec_trim_ows(s: const u8[:]) -> const u8[:] {
-    var start: i64 = 0;
-    while start < s.len && (s[start] == ' ' || s[start] == '\t') {
-        start += 1;
+    var start: i64 = s.len;
+    for b, i in s {
+        if b != ' ' && b != '\t' {
+            start = i;
+            break;
+        }
     }
-    var end: i64 = s.len;
-    while end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') {
-        end -= 1;
+    guard start >= 0 && start < s.len else { return ""; }
+    let tail = s[start..];
+    var end: i64 = 0;
+    for b, i in tail {
+        if b != ' ' && b != '\t' {
+            end = i + 1;
+        }
     }
-    return s[start..end];
+    guard end >= 0 && end <= tail.len else { return ""; }
+    return tail[..end];
 }
 
 inline fn sec_to_lower(b: u8) -> u8 {
@@ -113,7 +121,8 @@ fn is_valid_origin_port_suffix(rest: const u8[:]) -> bool {
 }
 
 fn matches_localhost_origin_prefix(origin: const u8[:], prefix: const u8[:]) -> bool {
-    guard sec_starts_with_ascii_fold(origin, prefix) else { return false; }
+    guard origin.len >= prefix.len && prefix.len >= 0 else { return false; }
+    guard sec_eq_ascii_fold(origin[..prefix.len], prefix) else { return false; }
     return is_valid_origin_port_suffix(origin[prefix.len..]);
 }
 
@@ -414,8 +423,7 @@ fn rl_find_or_alloc_bucket(lim: IpRateLimiter&, key: const u8[:], now_ms: i64) -
     var lru_idx:  i64 = 0;
     var lru_ms:   i64 = 9223372036854775807;
 
-    for i in MAX_RATE_LIMIT_BUCKETS {
-        let b .= lim.buckets[i];
+    for &b, i in lim.buckets {
         if b.active {
             if b.ip[..] == key {
                 return i, true;
@@ -430,6 +438,7 @@ fn rl_find_or_alloc_bucket(lim: IpRateLimiter&, key: const u8[:], now_ms: i64) -
     }
 
     let slot = if free_idx >= 0 { free_idx } else { lru_idx };
+    guard slot >= 0 && slot < MAX_RATE_LIMIT_BUCKETS else { return -1, false; }
     let cap_milli = rl_mul_sat_i64(lim.config.capacity, 1000);
     let b .= lim.buckets[slot];
     b.active = true;

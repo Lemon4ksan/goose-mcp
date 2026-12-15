@@ -17,6 +17,7 @@ import types.resources;
 import types.prompts;
 import types.client_reqs;
 import types.tasks;
+import .args;
 import .registry;
 import .tasks;
 
@@ -67,7 +68,8 @@ fn frame_count(o: const Outbox&) -> i64 {
 }
 
 fn outbox_write_u32_le(buf: u8[>..]&, off: i64, val: i64) {
-    guard off >= 0 && off + 4 <= buf.len else { return; }
+    let end = off + 4;
+    guard off >= 0 && end >= off && end <= buf.len else { return; }
     buf[off] = (val & 0xFF) as! u8;
     buf[off + 1] = ((val >> 8) & 0xFF) as! u8;
     buf[off + 2] = ((val >> 16) & 0xFF) as! u8;
@@ -75,26 +77,29 @@ fn outbox_write_u32_le(buf: u8[>..]&, off: i64, val: i64) {
 }
 
 fn outbox_read_u32_le(buf: const u8[:], off: i64) -> i64 {
-    guard off >= 0 && off + 4 <= buf.len else { return -1; }
-    let b0: i64 = buf[off];
-    let b1: i64 = buf[off + 1];
-    let b2: i64 = buf[off + 2];
-    let b3: i64 = buf[off + 3];
+    guard off >= 0 && off <= buf.len else { return -1; }
+    let w = buf[off..];
+    guard w.len >= 4 else { return -1; }
+    let b0: i64 = w[0];
+    let b1: i64 = w[1];
+    let b2: i64 = w[2];
+    let b3: i64 = w[3];
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
 fn frame_at(o: const Outbox&, idx: i64) -> const u8[:] {
     guard idx >= 0 && idx < o.count else { return ""; }
     var pos: i64 = 0;
-    var cur: i64 = 0;
-    while cur <= idx && pos + 4 <= o.buf.len {
+    for cur in idx + 1 {
         let flen = outbox_read_u32_le(o.buf[..], pos);
-        guard flen >= 0 && pos + 4 + flen <= o.buf.len else { return ""; }
+        let start = pos + 4;
+        guard flen >= 0 && start >= 0 else { return ""; }
+        let end = start + flen;
+        guard end >= start && end <= o.buf.len else { return ""; }
         if cur == idx {
-            return o.buf[pos + 4..pos + 4 + flen];
+            return o.buf[start..end];
         }
-        pos += 4 + flen;
-        cur += 1;
+        pos = end;
     }
     return "";
 }
@@ -258,13 +263,9 @@ fn add_completion(srv: Server&, target: mcp_types::CompletionRef) -> i32 {
 fn track_active_request(srv: Server&, id: mcp_wire::RpcId) -> i64 {
     guard mcp_wire::id_is_present(id) else { return -1; }
     for i in MAX_ACTIVE_REQUESTS {
-        if !srv.active_requests[i].active {
-            srv.active_requests[i] = ActiveRequestSlot {
-                active:        true,
-                id:            id,
-                cancelled:     false,
-                cancel_reason: [],
-            };
+        let slot .= srv.active_requests[i];
+        if !slot.active {
+            slot = ActiveRequestSlot { active: true, id: id, .. };
             return i;
         }
     }
@@ -273,19 +274,20 @@ fn track_active_request(srv: Server&, id: mcp_wire::RpcId) -> i64 {
 
 fn finish_active_request(srv: Server&, slot: i64) -> bool {
     guard slot >= 0 && slot < MAX_ACTIVE_REQUESTS else { return false; }
-    let was_cancelled = srv.active_requests[slot].cancelled;
-    srv.active_requests[slot] = ActiveRequestSlot { .. };
+    let req .= srv.active_requests[slot];
+    let was_cancelled = req.cancelled;
+    req = ActiveRequestSlot { .. };
     return was_cancelled;
 }
 
 fn mark_request_cancelled(srv: Server&, id: mcp_wire::RpcId, reason: const u8[:]) -> bool {
     guard mcp_wire::id_is_present(id) else { return false; }
-    for i in MAX_ACTIVE_REQUESTS {
-        if srv.active_requests[i].active && mcp_wire::id_eq(srv.active_requests[i].id, id) {
-            srv.active_requests[i].cancelled = true;
-            srv.active_requests[i].cancel_reason.clear();
-            let take = if reason.len <= 128 { reason.len } else { 128 };
-            if take > 0 { srv.active_requests[i].cancel_reason.append(reason[..take]); }
+    for &req in srv.active_requests {
+        if req.active && mcp_wire::id_eq(req.id, id) {
+            req.cancelled = true;
+            req.cancel_reason.clear();
+            let take = min(reason.len, 128);
+            if take > 0 { req.cancel_reason.append(reason[..take]); }
             return true;
         }
     }
@@ -295,9 +297,9 @@ fn mark_request_cancelled(srv: Server&, id: mcp_wire::RpcId, reason: const u8[:]
 // --- Resource subscriptions --------------------------------------------------
 
 fn find_subscription_slot(srv: const Server&, uri: const u8[:]) -> i64 {
-    for i in MAX_SUBSCRIPTIONS {
-        if srv.subscriptions[i].active && srv.subscriptions[i].uri[..] == uri {
-            return i;
+    for &sub, i in srv.subscriptions {
+        if sub.active {
+            if sub.uri[..] == uri { return i; }
         }
     }
     return -1;
@@ -310,10 +312,10 @@ fn is_subscribed(srv: const Server&, uri: const u8[:]) -> bool {
 fn subscribe_resource(srv: Server&, uri: const u8[:]) -> bool {
     guard uri.len > 0 && uri.len <= mcp_types::MAX_URI_LEN else { return false; }
     if find_subscription_slot(srv, uri) >= 0 { return true; }
-    for i in MAX_SUBSCRIPTIONS {
-        if !srv.subscriptions[i].active {
-            srv.subscriptions[i].active = true;
-            let _ = mcp_types::copy_bounded(srv.subscriptions[i].uri, uri);
+    for &sub in srv.subscriptions {
+        if !sub.active {
+            sub.active = true;
+            let _ = mcp_types::copy_bounded(sub.uri, uri);
             srv.subscription_count += 1;
             return true;
         }
@@ -354,7 +356,7 @@ fn notify_resource_updated(srv: const Server&, uri: const u8[:], outbox: Outbox&
     guard is_subscribed(srv, uri) else { return false; }
     var params: u8[>..] = [];
     params.append("{\"uri\":");
-    json::format_string(params, uri);
+    json_write_string(params, uri);
     params.push('}');
     var frame: u8[>..] = [];
     mcp_wire::encode_notification(frame, "notifications/resources/updated", params[..]);
@@ -375,10 +377,10 @@ fn send_log(
     }
     var params: u8[>..] = [];
     params.append("{\"level\":");
-    json::format_string(params, mcp_types::log_level_str(level));
+    json_write_string(params, mcp_types::log_level_str(level));
     if logger.len > 0 {
         params.append(",\"logger\":");
-        json::format_string(params, logger);
+        json_write_string(params, logger);
     }
     params.append(",\"data\":");
     params.append(if data_json.len > 0 { data_json } else { "null" });
@@ -397,7 +399,7 @@ fn send_log_text(
     outbox: Outbox&,
 ) -> bool {
     var data: u8[>..] = [];
-    json::format_string(data, msg);
+    json_write_string(data, msg);
     return send_log(srv, level, logger, data[..], outbox);
 }
 
@@ -405,7 +407,7 @@ fn format_progress_token(out: u8[>..]&, token: mcp_types::ProgressToken) -> bool
     match token {
         None => { return false; },
         Int t => { json::format_int(out, t.val); return true; },
-        Str t => { json::format_string(out, t.val[..]); return true; },
+        Str t => { json_write_string(out, t.val[..]); return true; },
     }
 }
 
@@ -431,7 +433,7 @@ fn send_progress(
     }
     if message.len > 0 {
         params.append(",\"message\":");
-        json::format_string(params, message);
+        json_write_string(params, message);
     }
     params.push('}');
     var frame: u8[>..] = [];
@@ -474,7 +476,7 @@ fn write_annotations_field(has_ann: bool, ann: const mcp_types::Annotations&, ou
     if ann.last_modified.len > 0 {
         if !first { out.push(','); }
         out.append("\"lastModified\":");
-        json::format_string(out, ann.last_modified);
+        json_write_string(out, ann.last_modified);
     }
     out.push('}');
 }
@@ -486,19 +488,19 @@ fn write_resource_body_fields(
     out:       u8[>..]&,
 ) {
     out.append("{\"uri\":");
-    json::format_string(out, uri);
+    json_write_string(out, uri);
     if mime_type.len > 0 {
         out.append(",\"mimeType\":");
-        json::format_string(out, mime_type);
+        json_write_string(out, mime_type);
     }
     match body {
         Text t => {
             out.append(",\"text\":");
-            json::format_string(out, t.text);
+            json_write_string(out, t.text);
         },
         Blob b => {
             out.append(",\"blob\":");
-            json::format_string(out, b.blob);
+            json_write_string(out, b.blob);
         },
     };
     out.push('}');
@@ -508,39 +510,39 @@ fn write_content_block_json(blk: mcp_types::ContentBlock, out: u8[>..]&) {
     match blk {
         Text t => {
             out.append("{\"type\":\"text\",\"text\":");
-            json::format_string(out, t.text.text);
+            json_write_string(out, t.text.text);
             write_annotations_field(t.text.has_annotations, t.text.annotations, out);
             out.push('}');
         },
         Image im => {
             out.append("{\"type\":\"image\",\"data\":");
-            json::format_string(out, im.image.data);
+            json_write_string(out, im.image.data);
             out.append(",\"mimeType\":");
-            json::format_string(out, im.image.mime_type);
+            json_write_string(out, im.image.mime_type);
             write_annotations_field(im.image.has_annotations, im.image.annotations, out);
             out.push('}');
         },
         Audio au => {
             out.append("{\"type\":\"audio\",\"data\":");
-            json::format_string(out, au.audio.data);
+            json_write_string(out, au.audio.data);
             out.append(",\"mimeType\":");
-            json::format_string(out, au.audio.mime_type);
+            json_write_string(out, au.audio.mime_type);
             write_annotations_field(au.audio.has_annotations, au.audio.annotations, out);
             out.push('}');
         },
         ResourceLink rl => {
             out.append("{\"type\":\"resource_link\",\"uri\":");
-            json::format_string(out, rl.link.uri);
+            json_write_string(out, rl.link.uri);
             out.append(",\"name\":");
-            json::format_string(out, rl.link.name);
-            if rl.link.title.len > 0 { out.append(",\"title\":"); json::format_string(out, rl.link.title); }
+            json_write_string(out, rl.link.name);
+            if rl.link.title.len > 0 { out.append(",\"title\":"); json_write_string(out, rl.link.title); }
             if rl.link.description.len > 0 {
                 out.append(",\"description\":");
-                json::format_string(out, rl.link.description);
+                json_write_string(out, rl.link.description);
             }
             if rl.link.mime_type.len > 0 {
                 out.append(",\"mimeType\":");
-                json::format_string(out, rl.link.mime_type);
+                json_write_string(out, rl.link.mime_type);
             }
             if rl.link.has_size { out.append(",\"size\":"); json::format_int(out, rl.link.size); }
             write_annotations_field(rl.link.has_annotations, rl.link.annotations, out);
@@ -562,10 +564,10 @@ fn write_content_block_json(blk: mcp_types::ContentBlock, out: u8[>..]&) {
 
 fn write_sampling_hints_json(req: const mcp_types::SamplingRequest&, out: u8[>..]&) {
     out.append("\"hints\":[");
-    for i in req.model_hints.len {
+    for &h, i in req.model_hints {
         if i > 0 { out.push(','); }
         out.append("{\"name\":");
-        json::format_string(out, req.model_hints[i].name);
+        json_write_string(out, h.name);
         out.push('}');
     }
     out.push(']');
@@ -603,46 +605,46 @@ fn write_sampling_prefs_json(req: const mcp_types::SamplingRequest&, out: u8[>..
 fn write_sampling_tools_json(req: const mcp_types::SamplingRequest&, out: u8[>..]&) {
     if req.tools.len > 0 {
         out.append(",\"tools\":[");
-        for i in req.tools.len {
+        for &tool, i in req.tools {
             if i > 0 { out.push(','); }
             out.append("{\"name\":");
-            json::format_string(out, req.tools[i].name[..]);
-            if req.tools[i].description.len > 0 {
+            json_write_string(out, tool.name[..]);
+            if tool.description.len > 0 {
                 out.append(",\"description\":");
-                json::format_string(out, req.tools[i].description);
+                json_write_string(out, tool.description);
             }
             out.append(",\"inputSchema\":");
-            mcp_schema::emit_json(req.tools[i].input_schema, out);
+            mcp_schema::emit_json(tool.input_schema, out);
             out.push('}');
         }
         out.push(']');
     }
     if req.has_tool_choice && req.tool_choice.has_mode {
         out.append(",\"toolChoice\":{\"mode\":");
-        json::format_string(out, mcp_types::tool_choice_mode_str(req.tool_choice.mode));
+        json_write_string(out, mcp_types::tool_choice_mode_str(req.tool_choice.mode));
         out.push('}');
     }
 }
 
 fn encode_sampling_params(req: const mcp_types::SamplingRequest&, out: u8[>..]&) {
     out.append("{\"messages\":[");
-    for i in req.messages.len {
+    for &msg, i in req.messages {
         if i > 0 { out.push(','); }
         out.append("{\"role\":");
-        json::format_string(out, mcp_types::role_str(req.messages[i].role));
+        json_write_string(out, mcp_types::role_str(msg.role));
         out.append(",\"content\":");
-        write_content_block_json(req.messages[i].content, out);
+        write_content_block_json(msg.content, out);
         out.push('}');
     }
     out.push(']');
     write_sampling_prefs_json(req, out);
     if req.system_prompt.len > 0 {
         out.append(",\"systemPrompt\":");
-        json::format_string(out, req.system_prompt);
+        json_write_string(out, req.system_prompt);
     }
     if req.include_context != mcp_types::IncludeContext.None {
         out.append(",\"includeContext\":");
-        json::format_string(out, mcp_types::include_context_str(req.include_context));
+        json_write_string(out, mcp_types::include_context_str(req.include_context));
     }
     if req.has_temperature {
         out.append(",\"temperature\":");
@@ -652,9 +654,9 @@ fn encode_sampling_params(req: const mcp_types::SamplingRequest&, out: u8[>..]&)
     json::format_int(out, req.max_tokens);
     if req.stop_sequences.len > 0 {
         out.append(",\"stopSequences\":[");
-        for i in req.stop_sequences.len {
+        for seq, i in req.stop_sequences {
             if i > 0 { out.push(','); }
-            json::format_string(out, req.stop_sequences[i]);
+            json_write_string(out, seq);
         }
         out.push(']');
     }
@@ -666,18 +668,18 @@ fn encode_elicitation_params(req: const mcp_types::ElicitationRequest&, out: u8[
     match req {
         Form f => {
             out.append("{\"mode\":\"form\",\"message\":");
-            json::format_string(out, f.message);
+            json_write_string(out, f.message);
             out.append(",\"requestedSchema\":");
             mcp_schema::emit_json(f.requested_schema, out);
             out.push('}');
         },
         Url u => {
             out.append("{\"mode\":\"url\",\"message\":");
-            json::format_string(out, u.message);
+            json_write_string(out, u.message);
             out.append(",\"url\":");
-            json::format_string(out, u.url);
+            json_write_string(out, u.url);
             out.append(",\"elicitationId\":");
-            json::format_string(out, u.elicitation_id[..]);
+            json_write_string(out, u.elicitation_id[..]);
             out.push('}');
         },
     }
@@ -693,15 +695,11 @@ fn make_server_req_id(seq: i64) -> mcp_wire::RpcId {
 }
 
 fn alloc_pending_server_req(srv: Server&, kind: ServerReqKind) -> mcp_wire::RpcId, bool {
-    for i in MAX_PENDING_SERVER_REQS {
-        if !srv.pending_server_reqs[i].active {
+    for &slot in srv.pending_server_reqs {
+        if !slot.active {
             let id = make_server_req_id(srv.next_server_req_id);
             srv.next_server_req_id += 1;
-            srv.pending_server_reqs[i] = PendingServerReqSlot {
-                active: true,
-                id:     id,
-                kind:   kind,
-            };
+            slot = PendingServerReqSlot { active: true, id: id, kind: kind };
             return id, true;
         }
     }
@@ -709,10 +707,10 @@ fn alloc_pending_server_req(srv: Server&, kind: ServerReqKind) -> mcp_wire::RpcI
 }
 
 fn resolve_pending_server_req(srv: Server&, id: mcp_wire::RpcId) -> ServerReqKind, bool {
-    for i in MAX_PENDING_SERVER_REQS {
-        if srv.pending_server_reqs[i].active && mcp_wire::id_eq(srv.pending_server_reqs[i].id, id) {
-            let k = srv.pending_server_reqs[i].kind;
-            srv.pending_server_reqs[i] = PendingServerReqSlot { .. };
+    for &slot in srv.pending_server_reqs {
+        if slot.active && mcp_wire::id_eq(slot.id, id) {
+            let k = slot.kind;
+            slot = PendingServerReqSlot { .. };
             return k, true;
         }
     }

@@ -15,6 +15,7 @@ import types.content;
 import types.resources;
 import types.prompts;
 import types.client_reqs;
+import .args;
 import .server;
 
 // Outcome of a synchronous server-to-client request (`roots/list`, `sampling/createMessage`, `elicitation/create`, `ping`).
@@ -185,7 +186,7 @@ fn reply_rpc_error<Pump>(
     ctx.has_rpc_error = true;
     ctx.rpc_error_code = code;
     ctx.rpc_error_msg.clear();
-    let take = if message.len <= 256 { message.len } else { 256 };
+    let take = min(message.len, 256);
     if take > 0 { ctx.rpc_error_msg.append(message[..take]); }
     ctx.replied = true;
 }
@@ -206,7 +207,7 @@ fn reply_prompt_block<Pump>(
 ) {
     if ctx.block_count > 0 { ctx.blocks_json.push(','); }
     ctx.blocks_json.append("{\"role\":");
-    json::format_string(ctx.blocks_json, mcp_types::role_str(role));
+    json_write_string(ctx.blocks_json, mcp_types::role_str(role));
     ctx.blocks_json.append(",\"content\":");
     write_content_block_json(blk, ctx.blocks_json);
     ctx.blocks_json.push('}');
@@ -228,7 +229,7 @@ fn reply_prompt<Pump>(
     messages:    const mcp_types::PromptMessage[:],
 ) {
     ctx.prompt_desc.clear();
-    let take = if description.len <= 256 { description.len } else { 256 };
+    let take = min(description.len, 256);
     if take > 0 { ctx.prompt_desc.append(description[..take]); }
     for &m in messages {
         reply_prompt_block(ctx, m.role, m.content);
@@ -245,14 +246,10 @@ fn reply_completion<Pump>(
 ) {
     ctx.comp_values_json.clear();
     ctx.comp_count = 0;
-    let limit = if values.len <= mcp_types::MAX_COMPLETION_VALUES {
-        values.len
-    } else {
-        mcp_types::MAX_COMPLETION_VALUES
-    };
+    let limit = min(values.len, mcp_types::MAX_COMPLETION_VALUES);
     for i in limit {
         if i > 0 { ctx.comp_values_json.push(','); }
-        json::format_string(ctx.comp_values_json, values[i]);
+        json_write_string(ctx.comp_values_json, values[i]);
         ctx.comp_count += 1;
     }
     ctx.comp_has_total = has_total;
@@ -269,7 +266,7 @@ fn reply_completion_result<Pump>(
     ctx.comp_count = 0;
     for i in res.values.len {
         if i > 0 { ctx.comp_values_json.push(','); }
-        json::format_string(ctx.comp_values_json, res.values[i]);
+        json_write_string(ctx.comp_values_json, res.values[i]);
         ctx.comp_count += 1;
     }
     ctx.comp_has_total = res.has_total;
@@ -281,7 +278,7 @@ fn reply_completion_result<Pump>(
 fn reply_task_created<Pump>(ctx: RequestCtx<Pump>&, status_message: const u8[:] = "") {
     ctx.task_deferred = true;
     ctx.task_status_msg.clear();
-    let take = if status_message.len <= 256 { status_message.len } else { 256 };
+    let take = min(status_message.len, 256);
     if take > 0 { ctx.task_status_msg.append(status_message[..take]); }
     ctx.replied = true;
 }
@@ -387,7 +384,7 @@ fn ctx_decode_key(raw_k: const u8[:], buf: u8[..32]&) -> const u8[:] {
 
 fn read_str_span_into(r: json::Reader&, scratch: u8[>..]&) -> i64, i64, bool {
     var tmp: u8[>..] = [];
-    let s = r.read_string(tmp);
+    let s = json_read_string(r, tmp);
     guard r.error.len == 0 else { return 0, 0, false; }
     let off = scratch.len;
     scratch.append(s);
@@ -395,17 +392,18 @@ fn read_str_span_into(r: json::Reader&, scratch: u8[>..]&) -> i64, i64, bool {
 }
 
 fn span_slice(scratch: const u8[:], off: i64, len: i64) -> const u8[:] {
-    guard len > 0 && off >= 0 && off + len <= scratch.len else { return ""; }
-    return scratch[off..off + len];
+    let end = off + len;
+    guard len > 0 && off >= 0 && end >= off && end <= scratch.len else { return ""; }
+    return scratch[off..end];
 }
 
 fn parse_single_root(r: json::Reader&, scratch: u8[>..]&, out_roots: mcp_types::Root[>..]&) -> bool {
-    guard r.peek() == '{' else { r.skip(); return false; }
+    guard json_peek(r) == '{' else { r.skip(); return false; }
     var u_off: i64 = 0;
     var u_len: i64 = 0;
     var n_off: i64 = 0;
     var n_len: i64 = 0;
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
         let k = ctx_decode_key(raw_k, kb);
         if k == "uri" {
@@ -433,9 +431,9 @@ fn parse_roots_result(
     out_roots: mcp_types::Root[>..]&,
 ) -> bool {
     var r = json::reader(raw);
-    guard r.peek() == '{' else { return false; }
+    guard json_peek(r) == '{' else { return false; }
     var saw_roots = false;
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         var kb: u8[..32] = [];
         let k = ctx_decode_key(raw_k, kb);
         if k == "roots" {
@@ -458,10 +456,11 @@ fn request_roots<Pump>(
     var len: i64 = 0;
     let st = ctx_exchange_request(ctx, "roots/list", "", off, len);
     guard st == ServerReqStatus.Ok else { return st; }
-    guard off >= 0 && len >= 0 && off + len <= ctx.resp_buf.len else {
+    let end = off + len;
+    guard off >= 0 && len >= 0 && end >= off && end <= ctx.resp_buf.len else {
         return ServerReqStatus.ParseError;
     }
-    guard parse_roots_result(ctx.resp_buf[off..off + len], ctx.resp_decoded, out_roots) else {
+    guard parse_roots_result(ctx.resp_buf[off..end], ctx.resp_decoded, out_roots) else {
         return ServerReqStatus.ParseError;
     }
     return ServerReqStatus.Ok;
@@ -508,9 +507,9 @@ fn parse_sampling_content(
     scratch: u8[>..]&,
     out_blk: mcp_types::ContentBlock&,
 ) -> bool {
-    guard r.peek() == '{' else { r.skip(); return false; }
+    guard json_peek(r) == '{' else { r.skip(); return false; }
     var sp = SamplingContentSpans { .. };
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         apply_sampling_content_member(r, raw_k, scratch, sp);
     };
     guard r.error.len == 0 else { return false; }
@@ -545,7 +544,7 @@ fn apply_sampling_result_member(
     let k = ctx_decode_key(raw_k, kb);
     if k == "role" {
         var tmp: u8[>..] = [];
-        let role_s = r.read_string(tmp);
+        let role_s = json_read_string(r, tmp);
         let parsed_r, ok_r = mcp_types::parse_role(role_s);
         if ok_r { sc.role = parsed_r; } else { r.fail("bad role"); }
     } else if k == "content" {
@@ -567,9 +566,9 @@ fn parse_sampling_result(
     out_res: mcp_types::SamplingResult&,
 ) -> bool {
     var r = json::reader(raw);
-    guard r.peek() == '{' else { return false; }
+    guard json_peek(r) == '{' else { return false; }
     var sc = SamplingResultScan { .. };
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         apply_sampling_result_member(r, raw_k, scratch, sc);
     };
     guard r.finish() && sc.has_content && sc.has_model else { return false; }
@@ -593,10 +592,11 @@ fn request_sampling<Pump>(
     var len: i64 = 0;
     let st = ctx_exchange_request(ctx, "sampling/createMessage", params[..], off, len);
     guard st == ServerReqStatus.Ok else { return st; }
-    guard off >= 0 && len >= 0 && off + len <= ctx.resp_buf.len else {
+    let end = off + len;
+    guard off >= 0 && len >= 0 && end >= off && end <= ctx.resp_buf.len else {
         return ServerReqStatus.ParseError;
     }
-    guard parse_sampling_result(ctx.resp_buf[off..off + len], ctx.resp_decoded, out_res) else {
+    guard parse_sampling_result(ctx.resp_buf[off..end], ctx.resp_decoded, out_res) else {
         return ServerReqStatus.ParseError;
     }
     return ServerReqStatus.Ok;
@@ -642,20 +642,19 @@ fn parse_elicitation_result(
     out_res: mcp_types::ElicitationResult&,
 ) -> bool {
     var r = json::reader(raw);
-    guard r.peek() == '{' else { return false; }
+    guard json_peek(r) == '{' else { return false; }
     var sc = ElicitationScan { .. };
-    r.each_member() { raw_k =>
+    json_each_member(r) { raw_k =>
         apply_elicitation_member(r, raw_k, scratch, sc);
     };
     guard r.finish() && sc.has_action else { return false; }
     let action_s = span_slice(scratch[..], sc.act_off, sc.act_len);
     let act, ok_act = mcp_types::parse_elicitation_action(action_s);
     guard ok_act else { return false; }
-    let content_slice = if sc.has_content && sc.c_start >= 0 && sc.c_end <= raw.len {
-        raw[sc.c_start..sc.c_end]
-    } else {
-        "{}"
-    };
+    let cs = if sc.has_content { sc.c_start } else { 0 };
+    let ce = if sc.has_content { sc.c_end } else { 0 };
+    guard cs >= 0 && ce >= cs && ce <= raw.len else { return false; }
+    let content_slice = if sc.has_content { raw[cs..ce] } else { "{}" };
     match act {
         Accept => { out_res = mcp_types::ElicitationResult.Accept { content: content_slice }; },
         Decline => { out_res = mcp_types::ElicitationResult.Decline; },
@@ -675,10 +674,11 @@ fn request_elicitation<Pump>(
     var len: i64 = 0;
     let st = ctx_exchange_request(ctx, "elicitation/create", params[..], off, len);
     guard st == ServerReqStatus.Ok else { return st; }
-    guard off >= 0 && len >= 0 && off + len <= ctx.resp_buf.len else {
+    let end = off + len;
+    guard off >= 0 && len >= 0 && end >= off && end <= ctx.resp_buf.len else {
         return ServerReqStatus.ParseError;
     }
-    guard parse_elicitation_result(ctx.resp_buf[off..off + len], ctx.resp_decoded, out_res) else {
+    guard parse_elicitation_result(ctx.resp_buf[off..end], ctx.resp_decoded, out_res) else {
         return ServerReqStatus.ParseError;
     }
     return ServerReqStatus.Ok;

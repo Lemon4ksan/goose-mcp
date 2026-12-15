@@ -55,15 +55,17 @@ struct MemoryPump {
 fn compact_mem_arena() {
     var next_frames: MemFrameSpan[>..] = [];
     var next_data:   u8[>..]           = [];
-    for sp in mem_arena.frames {
+    for &sp in mem_arena.frames {
         if sp.consumed { continue; }
         let idx = sp.bus_id as i64;
-        if idx < 0 || idx >= mem_arena.buses.len || !mem_arena.buses[idx].active {
-            continue;
-        }
+        if idx < 0 || idx >= mem_arena.buses.len { continue; }
+        if !mem_arena.buses[idx].active { continue; }
         let new_off = next_data.len;
-        if sp.len > 0 && sp.off >= 0 && sp.off + sp.len <= mem_arena.data.len {
-            next_data.append(mem_arena.data[sp.off..sp.off + sp.len]);
+        let off = sp.off;
+        let len = sp.len;
+        let end = off + len;
+        if len > 0 && off >= 0 && end >= off && end <= mem_arena.data.len {
+            next_data.append(mem_arena.data[off..end]);
         }
         next_frames.push(MemFrameSpan {
             bus_id:   sp.bus_id,
@@ -74,7 +76,7 @@ fn compact_mem_arena() {
         });
     }
     mem_arena.frames.clear();
-    for f in next_frames {
+    for &f in next_frames {
         mem_arena.frames.push(f);
     }
     mem_arena.data.clear();
@@ -89,10 +91,10 @@ fn maybe_compact_mem_arena() {
 }
 
 fn clear_bus_frames(bus_id: i32) {
-    for i in mem_arena.frames.len {
-        if mem_arena.frames[i].bus_id == bus_id && !mem_arena.frames[i].consumed {
-            mem_arena.frames[i].consumed = true;
-            mem_arena.dead_bytes += mem_arena.frames[i].len;
+    for &sp in mem_arena.frames {
+        if sp.bus_id == bus_id && !sp.consumed {
+            sp.consumed = true;
+            mem_arena.dead_bytes += sp.len;
         }
     }
     maybe_compact_mem_arena();
@@ -112,14 +114,16 @@ fn mem_push(bus_id: i32, kind: i32, frame: const u8[:]) {
 
 fn mem_pop(bus_id: i32, kind: i32, out: u8[>..]&) -> bool {
     out.clear();
-    for i in mem_arena.frames.len {
-        let sp = mem_arena.frames[i];
+    for &sp in mem_arena.frames {
         if !sp.consumed && sp.bus_id == bus_id && sp.kind == kind {
-            if sp.len > 0 && sp.off >= 0 && sp.off + sp.len <= mem_arena.data.len {
-                out.append(mem_arena.data[sp.off..sp.off + sp.len]);
+            let off = sp.off;
+            let len = sp.len;
+            let end = off + len;
+            if len > 0 && off >= 0 && end >= off && end <= mem_arena.data.len {
+                out.append(mem_arena.data[off..end]);
             }
-            mem_arena.frames[i].consumed = true;
-            mem_arena.dead_bytes += sp.len;
+            sp.consumed = true;
+            mem_arena.dead_bytes += len;
             return true;
         }
     }
@@ -128,7 +132,7 @@ fn mem_pop(bus_id: i32, kind: i32, out: u8[>..]&) -> bool {
 
 fn mem_count(bus_id: i32, kind: i32) -> i64 {
     var n: i64 = 0;
-    for sp in mem_arena.frames {
+    for &sp in mem_arena.frames {
         if !sp.consumed && sp.bus_id == bus_id && sp.kind == kind {
             n += 1;
         }
@@ -137,15 +141,21 @@ fn mem_count(bus_id: i32, kind: i32) -> i64 {
 }
 
 fn new_memory_transport() -> MemoryTransport {
-    for i in mem_arena.buses.len {
-        if !mem_arena.buses[i].active {
-            mem_arena.buses[i] = MemBusSlot { active: true, closed: false };
-            clear_bus_frames(i as! i32);
-            return MemoryTransport { id: i as! i32 };
+    var free_idx: i64 = -1;
+    for &bus, i in mem_arena.buses {
+        if !bus.active {
+            free_idx = i;
+            break;
         }
     }
+    if free_idx >= 0 && free_idx < mem_arena.buses.len {
+        let bus .= mem_arena.buses[free_idx];
+        bus = MemBusSlot { active: true, .. };
+        clear_bus_frames(free_idx as! i32);
+        return MemoryTransport { id: free_idx as! i32 };
+    }
     let idx = mem_arena.buses.len as! i32;
-    mem_arena.buses.push(MemBusSlot { active: true, closed: false });
+    mem_arena.buses.push(MemBusSlot { active: true, .. });
     return MemoryTransport { id: idx };
 }
 
@@ -162,8 +172,8 @@ fn close(tr: MemoryTransport) {
 fn release_memory_transport(tr: MemoryTransport) {
     let idx = tr.id as i64;
     guard idx >= 0 && idx < mem_arena.buses.len else { return; }
-    mem_arena.buses[idx].active = false;
-    mem_arena.buses[idx].closed = true;
+    let bus .= mem_arena.buses[idx];
+    bus = MemBusSlot { active: false, closed: true };
     clear_bus_frames(tr.id);
 }
 
@@ -175,7 +185,8 @@ fn is_closed(tr: MemoryTransport) -> bool {
 
 fn send_c2s(tr: MemoryTransport, frame: const u8[:]) -> bool {
     let idx = tr.id as i64;
-    guard idx >= 0 && idx < mem_arena.buses.len && !mem_arena.buses[idx].closed else { return false; }
+    guard idx >= 0 && idx < mem_arena.buses.len else { return false; }
+    if mem_arena.buses[idx].closed { return false; }
     mem_push(tr.id, MEM_KIND_C2S, frame);
     return true;
 }
@@ -192,7 +203,8 @@ fn recv_c2s(tr: MemoryTransport, out: u8[>..]&) -> bool {
 
 fn send_s2c(tr: MemoryTransport, frame: const u8[:]) -> bool {
     let idx = tr.id as i64;
-    guard idx >= 0 && idx < mem_arena.buses.len && !mem_arena.buses[idx].closed else { return false; }
+    guard idx >= 0 && idx < mem_arena.buses.len else { return false; }
+    if mem_arena.buses[idx].closed { return false; }
     mem_push(tr.id, MEM_KIND_S2C, frame);
     return true;
 }
@@ -236,7 +248,10 @@ fn pump_exchange(
     resp_out:  u8[>..]&,
 ) -> mcp_server::ServerReqStatus {
     let idx = p.id as i64;
-    guard idx >= 0 && idx < mem_arena.buses.len && !mem_arena.buses[idx].closed else {
+    guard idx >= 0 && idx < mem_arena.buses.len else {
+        return mcp_server::ServerReqStatus.TransportClosed;
+    }
+    if mem_arena.buses[idx].closed {
         return mcp_server::ServerReqStatus.TransportClosed;
     }
     mem_push(p.id, MEM_KIND_S2C, req_json);

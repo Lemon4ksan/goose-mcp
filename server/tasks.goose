@@ -9,6 +9,7 @@ import os;
 import json;
 import types.protocol;
 import types.tasks;
+import .args;
 import .pagination;
 
 const MAX_TASKS:                  i64         = 256;
@@ -72,12 +73,14 @@ fn generate_task_id_hex(out: u8[..64]&) -> bool {
     out.clear();
     var raw: u8[16] = [0; 16];
     guard ::random_bytes(raw[..]) else { return false; }
+    let hex = TASK_HEX_DIGITS;
     for b in raw {
         let hi = ((b >> 4) & 0x0F) as i64;
         let lo = (b & 0x0F) as i64;
-        guard hi >= 0 && hi < 16 && lo >= 0 && lo < 16 else { return false; }
-        out.push(TASK_HEX_DIGITS[hi]);
-        out.push(TASK_HEX_DIGITS[lo]);
+        guard hi >= 0 && hi < hex.len else { return false; }
+        guard lo >= 0 && lo < hex.len else { return false; }
+        out.push(hex[hi]);
+        out.push(hex[lo]);
     }
     return true;
 }
@@ -85,11 +88,13 @@ fn generate_task_id_hex(out: u8[..64]&) -> bool {
 fn find_task_slot_raw(reg: const TaskRegistry&, task_id: const u8[:]) -> i64 {
     guard task_id.len > 0 else { return -1; }
     let base = reg_slot_base(reg);
-    guard base >= 0 else { return -1; }
-    for i in MAX_TASKS {
-        let idx = base + i;
-        if task_arena.slots[idx].rec.active && task_arena.slots[idx].rec.task_id[..] == task_id {
-            return idx;
+    let end = base + MAX_TASKS;
+    guard base >= 0 && end >= base && end <= task_arena.slots.len else { return -1; }
+    for &slot, i in task_arena.slots[base..end] {
+        if slot.rec.active {
+            if slot.rec.task_id[..] == task_id {
+                return base + i;
+            }
         }
     }
     return -1;
@@ -111,18 +116,20 @@ fn task_is_expired(rec: const mcp_types::TaskRecord&, now_ms: i64) -> bool {
 
 fn compact_task_result_arena() {
     var next_arena: u8[>..] = [];
-    for i in task_arena.slots.len {
-        if !task_arena.slots[i].rec.active { continue; }
-        let off = task_arena.slots[i].rec.result_off;
-        let len = task_arena.slots[i].rec.result_len;
-        if len <= 0 || off < 0 || off + len > task_arena.result_arena.len {
-            task_arena.slots[i].rec.result_off = 0;
-            task_arena.slots[i].rec.result_len = 0;
+    for &slot in task_arena.slots {
+        let rec .= slot.rec;
+        if !rec.active { continue; }
+        let off = rec.result_off;
+        let len = rec.result_len;
+        let end = off + len;
+        if len <= 0 || off < 0 || end < off || end > task_arena.result_arena.len {
+            rec.result_off = 0;
+            rec.result_len = 0;
             continue;
         }
         let new_off = next_arena.len;
-        next_arena.append(task_arena.result_arena[off..off + len]);
-        task_arena.slots[i].rec.result_off = new_off;
+        next_arena.append(task_arena.result_arena[off..end]);
+        rec.result_off = new_off;
     }
     task_arena.result_arena.clear();
     task_arena.result_arena.append(next_arena[..]);
@@ -131,14 +138,16 @@ fn compact_task_result_arena() {
 
 fn clear_task_slot(reg: TaskRegistry&, slot_idx: i64) {
     guard slot_idx >= 0 && slot_idx < task_arena.slots.len else { return; }
+    let slot .= task_arena.slots[slot_idx];
     let mid = reg.id as i64;
-    if task_arena.slots[slot_idx].rec.active && mid >= 0 && mid < task_arena.metas.len {
-        if task_arena.metas[mid].active_count > 0 {
-            task_arena.metas[mid].active_count -= 1;
+    if slot.rec.active && mid >= 0 && mid < task_arena.metas.len {
+        let meta .= task_arena.metas[mid];
+        if meta.active_count > 0 {
+            meta.active_count -= 1;
         }
     }
-    task_arena.dead_bytes += task_arena.slots[slot_idx].rec.result_len;
-    task_arena.slots[slot_idx].rec = mcp_types::TaskRecord { .. };
+    task_arena.dead_bytes += slot.rec.result_len;
+    slot.rec = mcp_types::TaskRecord { .. };
 }
 
 // Reclaims dead bytes in `task_arena.result_arena` when called between dispatch frames.
@@ -155,6 +164,7 @@ fn prune_expired_tasks(reg: TaskRegistry&, now_ms: i64) -> i64 {
     var evicted: i64 = 0;
     for i in MAX_TASKS {
         let idx = base + i;
+        if idx < 0 || idx >= task_arena.slots.len { break; }
         if task_is_expired(task_arena.slots[idx].rec, now_ms) {
             clear_task_slot(reg, idx);
             evicted += 1;
@@ -165,11 +175,11 @@ fn prune_expired_tasks(reg: TaskRegistry&, now_ms: i64) -> i64 {
 
 fn find_free_task_slot(reg: const TaskRegistry&) -> i64 {
     let base = reg_slot_base(reg);
-    guard base >= 0 else { return -1; }
-    for i in MAX_TASKS {
-        let idx = base + i;
-        if !task_arena.slots[idx].rec.active {
-            return idx;
+    let end = base + MAX_TASKS;
+    guard base >= 0 && end >= base && end <= task_arena.slots.len else { return -1; }
+    for &slot, i in task_arena.slots[base..end] {
+        if !slot.rec.active {
+            return base + i;
         }
     }
     return -1;
@@ -177,16 +187,16 @@ fn find_free_task_slot(reg: const TaskRegistry&) -> i64 {
 
 fn find_oldest_terminal_task_slot(reg: const TaskRegistry&) -> i64 {
     let base = reg_slot_base(reg);
-    guard base >= 0 else { return -1; }
+    let end = base + MAX_TASKS;
+    guard base >= 0 && end >= base && end <= task_arena.slots.len else { return -1; }
     var best_idx: i64 = -1;
     var best_ts:  i64 = 0;
-    for i in MAX_TASKS {
-        let idx = base + i;
-        if !task_arena.slots[idx].rec.active { continue; }
-        if !mcp_types::is_terminal_task_status(task_arena.slots[idx].rec.status) { continue; }
-        if best_idx < 0 || task_arena.slots[idx].rec.created_at < best_ts {
-            best_idx = idx;
-            best_ts = task_arena.slots[idx].rec.created_at;
+    for &slot, i in task_arena.slots[base..end] {
+        if !slot.rec.active { continue; }
+        if !mcp_types::is_terminal_task_status(slot.rec.status) { continue; }
+        if best_idx < 0 || slot.rec.created_at < best_ts {
+            best_idx = base + i;
+            best_ts = slot.rec.created_at;
         }
     }
     return best_idx;
@@ -204,6 +214,9 @@ fn create_task(
     guard mid >= 0 && mid < task_arena.metas.len else {
         return mcp_types::TaskRecord { .. }, false;
     }
+    let def_ttl = task_arena.metas[mid].default_ttl_ms;
+    let def_poll = task_arena.metas[mid].default_poll_interval_ms;
+
     let _ = prune_expired_tasks(reg, now_ms);
     var slot = find_free_task_slot(reg);
     if slot < 0 {
@@ -222,23 +235,26 @@ fn create_task(
         return mcp_types::TaskRecord { .. }, false;
     }
 
-    let eff_ttl = if has_ttl { ttl_ms } else { task_arena.metas[mid].default_ttl_ms };
-    task_arena.slots[slot].rec = mcp_types::TaskRecord {
+    guard slot >= 0 && slot < task_arena.slots.len else {
+        return mcp_types::TaskRecord { .. }, false;
+    }
+    guard mid >= 0 && mid < task_arena.metas.len else {
+        return mcp_types::TaskRecord { .. }, false;
+    }
+    task_arena.metas[mid].active_count += 1;
+    let eff_ttl = if has_ttl { ttl_ms } else { def_ttl };
+    let slot_ref .= task_arena.slots[slot];
+    slot_ref.rec = mcp_types::TaskRecord {
         active:           true,
         task_id:          tid,
         status:           mcp_types::TaskStatus.Working,
-        status_message:   [],
         created_at:       now_ms,
         last_updated_at:  now_ms,
         ttl_ms:           eff_ttl,
-        poll_interval_ms: task_arena.metas[mid].default_poll_interval_ms,
-        result_json:      "",
-        result_off:       0,
-        result_len:       0,
-        is_error:         false,
+        poll_interval_ms: def_poll,
+        ..
     };
-    task_arena.metas[mid].active_count += 1;
-    return task_arena.slots[slot].rec, true;
+    return slot_ref.rec, true;
 }
 
 // Looks up an active, non-expired task by `task_id`.
@@ -253,7 +269,7 @@ fn get_task(reg: TaskRegistry&, task_id: const u8[:], now_ms: i64) -> mcp_types:
 
 fn set_task_message(dst: u8[..256]&, msg: const u8[:]) {
     dst.clear();
-    let take = if msg.len <= dst.cap { msg.len } else { dst.cap };
+    let take = min(msg.len, dst.cap);
     if take > 0 { dst.append(msg[..take]); }
 }
 
@@ -268,28 +284,28 @@ fn set_task_status(
     let _ = prune_expired_tasks(reg, now_ms);
     let slot = find_task_slot_raw(reg, task_id);
     guard slot >= 0 && slot < task_arena.slots.len else { return false; }
-    guard !mcp_types::is_terminal_task_status(task_arena.slots[slot].rec.status) else {
+    let rec .= task_arena.slots[slot].rec;
+    guard !mcp_types::is_terminal_task_status(rec.status) else {
         return false;
     }
 
-    task_arena.slots[slot].rec.status = status;
-    task_arena.slots[slot].rec.last_updated_at = now_ms;
-    set_task_message(task_arena.slots[slot].rec.status_message, status_message);
+    rec.status = status;
+    rec.last_updated_at = now_ms;
+    set_task_message(rec.status_message, status_message);
     return true;
 }
 
-fn store_task_result_bytes(slot: i64, result_json: const u8[:]) {
-    guard slot >= 0 && slot < task_arena.slots.len else { return; }
-    task_arena.dead_bytes += task_arena.slots[slot].rec.result_len;
+fn store_task_result_bytes(rec: mcp_types::TaskRecord&, result_json: const u8[:]) {
+    task_arena.dead_bytes += rec.result_len;
     if result_json.len == 0 {
-        task_arena.slots[slot].rec.result_off = 0;
-        task_arena.slots[slot].rec.result_len = 0;
+        rec.result_off = 0;
+        rec.result_len = 0;
         return;
     }
     let off = task_arena.result_arena.len;
     task_arena.result_arena.append(result_json);
-    task_arena.slots[slot].rec.result_off = off;
-    task_arena.slots[slot].rec.result_len = result_json.len;
+    rec.result_off = off;
+    rec.result_len = result_json.len;
 }
 
 // Transitions a non-terminal task to `Completed` and stores its JSON result payload.
@@ -304,15 +320,16 @@ fn complete_task(
     let _ = prune_expired_tasks(reg, now_ms);
     let slot = find_task_slot_raw(reg, task_id);
     guard slot >= 0 && slot < task_arena.slots.len else { return false; }
-    guard !mcp_types::is_terminal_task_status(task_arena.slots[slot].rec.status) else {
+    let rec .= task_arena.slots[slot].rec;
+    guard !mcp_types::is_terminal_task_status(rec.status) else {
         return false;
     }
 
-    store_task_result_bytes(slot, result_json);
-    task_arena.slots[slot].rec.status = mcp_types::TaskStatus.Completed;
-    task_arena.slots[slot].rec.is_error = is_error;
-    task_arena.slots[slot].rec.last_updated_at = now_ms;
-    set_task_message(task_arena.slots[slot].rec.status_message, status_message);
+    store_task_result_bytes(rec, result_json);
+    rec.status = mcp_types::TaskStatus.Completed;
+    rec.is_error = is_error;
+    rec.last_updated_at = now_ms;
+    set_task_message(rec.status_message, status_message);
     return true;
 }
 
@@ -327,15 +344,16 @@ fn fail_task(
     let _ = prune_expired_tasks(reg, now_ms);
     let slot = find_task_slot_raw(reg, task_id);
     guard slot >= 0 && slot < task_arena.slots.len else { return false; }
-    guard !mcp_types::is_terminal_task_status(task_arena.slots[slot].rec.status) else {
+    let rec .= task_arena.slots[slot].rec;
+    guard !mcp_types::is_terminal_task_status(rec.status) else {
         return false;
     }
 
-    store_task_result_bytes(slot, result_json);
-    task_arena.slots[slot].rec.status = mcp_types::TaskStatus.Failed;
-    task_arena.slots[slot].rec.is_error = true;
-    task_arena.slots[slot].rec.last_updated_at = now_ms;
-    set_task_message(task_arena.slots[slot].rec.status_message, status_message);
+    store_task_result_bytes(rec, result_json);
+    rec.status = mcp_types::TaskStatus.Failed;
+    rec.is_error = true;
+    rec.last_updated_at = now_ms;
+    set_task_message(rec.status_message, status_message);
     return true;
 }
 
@@ -351,14 +369,15 @@ fn cancel_task(
     guard slot >= 0 && slot < task_arena.slots.len else {
         return mcp_types::TaskRecord { .. }, false;
     }
-    guard !mcp_types::is_terminal_task_status(task_arena.slots[slot].rec.status) else {
-        return task_arena.slots[slot].rec, false;
+    let rec .= task_arena.slots[slot].rec;
+    guard !mcp_types::is_terminal_task_status(rec.status) else {
+        return rec, false;
     }
 
-    task_arena.slots[slot].rec.status = mcp_types::TaskStatus.Cancelled;
-    task_arena.slots[slot].rec.last_updated_at = now_ms;
-    set_task_message(task_arena.slots[slot].rec.status_message, status_message);
-    return task_arena.slots[slot].rec, true;
+    rec.status = mcp_types::TaskStatus.Cancelled;
+    rec.last_updated_at = now_ms;
+    set_task_message(rec.status_message, status_message);
+    return rec, true;
 }
 
 // Returns `(result_json_slice, task_record, found)` for `tasks/result`.
@@ -375,10 +394,11 @@ fn get_task_result(
     let rec = task_arena.slots[slot].rec;
     let off = rec.result_off;
     let len = rec.result_len;
-    if len <= 0 || off < 0 || off + len > task_arena.result_arena.len {
+    let end = off + len;
+    if len <= 0 || off < 0 || end < off || end > task_arena.result_arena.len {
         return "", rec, true;
     }
-    return task_arena.result_arena[off..off + len], rec, true;
+    return task_arena.result_arena[off..end], rec, true;
 }
 
 // Collects active non-expired task slot indices in `task_arena.slots` and computes pagination.
@@ -394,11 +414,11 @@ fn list_tasks(
     out_indices.clear();
     let _ = prune_expired_tasks(reg, now_ms);
     let base = reg_slot_base(reg);
-    if base >= 0 {
-        for i in MAX_TASKS {
-            let idx = base + i;
-            if task_arena.slots[idx].rec.active {
-                out_indices.push(idx);
+    let end = base + MAX_TASKS;
+    if base >= 0 && end >= base && end <= task_arena.slots.len {
+        for &slot, i in task_arena.slots[base..end] {
+            if slot.rec.active {
+                out_indices.push(base + i);
             }
         }
     }
@@ -477,12 +497,12 @@ fn write_iso8601_utc(ms_in: i64, out: u8[>..]&) {
 // Writes a `TaskRecord` JSON object (`taskId`, `status`, optional `statusMessage`, `createdAt`, `lastUpdatedAt`, `ttl`, `pollInterval`).
 fn write_task_json(rec: const mcp_types::TaskRecord&, out: u8[>..]&) {
     out.append("{\"taskId\":");
-    json::format_string(out, rec.task_id[..]);
+    json_write_string(out, rec.task_id[..]);
     out.append(",\"status\":");
-    json::format_string(out, mcp_types::task_status_str(rec.status));
+    json_write_string(out, mcp_types::task_status_str(rec.status));
     if rec.status_message.len > 0 {
         out.append(",\"statusMessage\":");
-        json::format_string(out, rec.status_message[..]);
+        json_write_string(out, rec.status_message[..]);
     }
     out.append(",\"createdAt\":");
     write_iso8601_utc(rec.created_at, out);

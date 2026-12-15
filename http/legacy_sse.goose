@@ -30,18 +30,9 @@ fn send_legacy_sse_replay<Io>(
     last_event_id: const u8[:],
 ) -> bool {
     var stream_ok = true;
-    if last_event_id.len > 0 {
-        let _ = replay_after(state.sessions, slot, last_event_id) { ev =>
-            if stream_ok {
-                stream_ok = send_sse_chunk(io, ev.event, ev.data, ev.id, 0);
-            }
-        };
-        guard stream_ok else { return false; }
-        return send_http_chunk_end(io);
-    }
-
     // Without Last-Event-ID on a session reconnect, emit buffered message events after endpoint.
-    let _ = replay_after(state.sessions, slot, "1") { ev =>
+    let after_id = if last_event_id.len > 0 { last_event_id } else { "1" };
+    let _ = replay_after(state.sessions, slot, after_id) { ev =>
         if stream_ok {
             stream_ok = send_sse_chunk(io, ev.event, ev.data, ev.id, 0);
         }

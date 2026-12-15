@@ -143,8 +143,9 @@ fn intern_reg_str(s: const u8[:]) -> StrSpan {
 fn reg_str(sp: StrSpan) -> const u8[:] {
     guard sp.off >= 0 && sp.len > 0 else { return ""; }
     let start: i64 = sp.off;
-    let end:   i64 = start + sp.len;
-    guard end <= reg_arena.strings.len else { return ""; }
+    let slen:  i64 = sp.len;
+    let end = start + slen;
+    guard start >= 0 && end >= start && end <= reg_arena.strings.len else { return ""; }
     return reg_arena.strings[start..end];
 }
 
@@ -194,69 +195,70 @@ fn store_tool_annotations(
 
 fn reg_tool_count(reg: const ServerRegistry&) -> i64 {
     var n: i64 = 0;
-    for i in reg_arena.tools.len {
-        if reg_arena.tools[i].reg_id == reg.id { n += 1; }
+    for &t in reg_arena.tools {
+        if t.reg_id == reg.id { n += 1; }
     }
     return n;
 }
 
 fn reg_resource_count(reg: const ServerRegistry&) -> i64 {
     var n: i64 = 0;
-    for i in reg_arena.resources.len {
-        if reg_arena.resources[i].reg_id == reg.id { n += 1; }
+    for &r in reg_arena.resources {
+        if r.reg_id == reg.id { n += 1; }
     }
     return n;
 }
 
 fn reg_template_count(reg: const ServerRegistry&) -> i64 {
     var n: i64 = 0;
-    for i in reg_arena.templates.len {
-        if reg_arena.templates[i].reg_id == reg.id { n += 1; }
+    for &t in reg_arena.templates {
+        if t.reg_id == reg.id { n += 1; }
     }
     return n;
 }
 
 fn reg_prompt_count(reg: const ServerRegistry&) -> i64 {
     var n: i64 = 0;
-    for i in reg_arena.prompts.len {
-        if reg_arena.prompts[i].reg_id == reg.id { n += 1; }
+    for &p in reg_arena.prompts {
+        if p.reg_id == reg.id { n += 1; }
     }
     return n;
 }
 
 fn collect_reg_tool_indices(reg: const ServerRegistry&, out: i64[>..]&) {
     out.clear();
-    for i in reg_arena.tools.len {
-        if reg_arena.tools[i].reg_id == reg.id { out.push(i); }
+    for &t, i in reg_arena.tools {
+        if t.reg_id == reg.id { out.push(i); }
     }
 }
 
 fn collect_reg_resource_indices(reg: const ServerRegistry&, out: i64[>..]&) {
     out.clear();
-    for i in reg_arena.resources.len {
-        if reg_arena.resources[i].reg_id == reg.id { out.push(i); }
+    for &r, i in reg_arena.resources {
+        if r.reg_id == reg.id { out.push(i); }
     }
 }
 
 fn collect_reg_template_indices(reg: const ServerRegistry&, out: i64[>..]&) {
     out.clear();
-    for i in reg_arena.templates.len {
-        if reg_arena.templates[i].reg_id == reg.id { out.push(i); }
+    for &t, i in reg_arena.templates {
+        if t.reg_id == reg.id { out.push(i); }
     }
 }
 
 fn collect_reg_prompt_indices(reg: const ServerRegistry&, out: i64[>..]&) {
     out.clear();
-    for i in reg_arena.prompts.len {
-        if reg_arena.prompts[i].reg_id == reg.id { out.push(i); }
+    for &p, i in reg_arena.prompts {
+        if p.reg_id == reg.id { out.push(i); }
     }
 }
 
 fn alloc_handler_id(reg: ServerRegistry&) -> i32 {
     let idx = reg.id as i64;
     guard idx >= 0 && idx < reg_arena.metas.len else { return -1; }
-    let id = reg_arena.metas[idx].next_handler_id;
-    reg_arena.metas[idx].next_handler_id += 1;
+    let meta .= reg_arena.metas[idx];
+    let id = meta.next_handler_id;
+    meta.next_handler_id += 1;
     return id;
 }
 
@@ -278,27 +280,27 @@ fn completion_ref_eq(a: const mcp_types::CompletionRef&, b: const mcp_types::Com
 }
 
 fn find_tool_by_name(reg: const ServerRegistry&, name: const u8[:]) -> i64 {
-    for i in reg_arena.tools.len {
-        if reg_arena.tools[i].reg_id == reg.id && reg_arena.tools[i].name[..] == name {
-            return i;
+    for &t, i in reg_arena.tools {
+        if t.reg_id == reg.id {
+            if t.name[..] == name { return i; }
         }
     }
     return -1;
 }
 
 fn find_resource_by_uri(reg: const ServerRegistry&, uri: const u8[:]) -> i64 {
-    for i in reg_arena.resources.len {
-        if reg_arena.resources[i].reg_id == reg.id && reg_arena.resources[i].uri[..] == uri {
-            return i;
+    for &r, i in reg_arena.resources {
+        if r.reg_id == reg.id {
+            if r.uri[..] == uri { return i; }
         }
     }
     return -1;
 }
 
 fn match_resource_template(reg: const ServerRegistry&, uri: const u8[:]) -> i64, UriParams, bool {
-    for i in reg_arena.templates.len {
-        if reg_arena.templates[i].reg_id != reg.id { continue; }
-        let params, ok = match_uri_template(reg_arena.templates[i].uri_template[..], uri);
+    for &t, i in reg_arena.templates {
+        if t.reg_id != reg.id { continue; }
+        let params, ok = match_uri_template(t.uri_template[..], uri);
         if ok {
             return i, params, true;
         }
@@ -307,19 +309,18 @@ fn match_resource_template(reg: const ServerRegistry&, uri: const u8[:]) -> i64,
 }
 
 fn find_prompt_by_name(reg: const ServerRegistry&, name: const u8[:]) -> i64 {
-    for i in reg_arena.prompts.len {
-        if reg_arena.prompts[i].reg_id == reg.id && reg_arena.prompts[i].name[..] == name {
-            return i;
+    for &p, i in reg_arena.prompts {
+        if p.reg_id == reg.id {
+            if p.name[..] == name { return i; }
         }
     }
     return -1;
 }
 
 fn find_completion(reg: const ServerRegistry&, target: const mcp_types::CompletionRef&) -> i64 {
-    for i in reg_arena.completions.len {
-        if reg_arena.completions[i].reg_id == reg.id &&
-           completion_ref_eq(reg_arena.completions[i].entry.ref, target) {
-            return i;
+    for &c, i in reg_arena.completions {
+        if c.reg_id == reg.id {
+            if completion_ref_eq(c.entry.ref, target) { return i; }
         }
     }
     return -1;

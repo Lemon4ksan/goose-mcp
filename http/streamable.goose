@@ -179,11 +179,13 @@ fn send_sse_chunk<Io>(
 
 fn consume_rx_prefix(rx_buf: u8[>..]&, consumed: i64) {
     guard consumed > 0 else { return; }
-    if consumed >= rx_buf.len {
+    let len = rx_buf.len;
+    if consumed >= len {
         rx_buf.clear();
         return;
     }
-    let rem = rx_buf.len - consumed;
+    let rem = len - consumed;
+    guard rem > 0 && rem <= rx_buf.len && consumed <= rx_buf.len else { return; }
     rx_buf[..rem].move_from(rx_buf[consumed..]);
     rx_buf.resize(rem);
 }
@@ -242,6 +244,7 @@ fn parse_accept_header(accept_hdr: const u8[:]) -> bool, bool {
     var start: i64 = 0;
     for i in (clean.len + 1) {
         if i == clean.len || clean[i] == ',' {
+            guard start >= 0 && start <= i && i <= clean.len else { break; }
             let item = split_media_type_token(clean[start..i]);
             if sec_eq_ascii_fold(item, "application/json") || sec_eq_ascii_fold(item, "application/*") {
                 accepts_json = true;
@@ -268,7 +271,8 @@ fn decode_chunked_http_body(
     out_body:  u8[>..]&,
 ) -> u16 {
     var cursor: i64 = 0;
-    while cursor < raw_body.len {
+    loop {
+        if cursor >= raw_body.len { return 400; }
         let d_start, d_end, st = h1::parse_next_chunk_span(raw_body, cursor);
         if st == h1::ParseStatus.PayloadTooLarge { return 413; }
         if st != h1::ParseStatus.Complete { return 400; }
@@ -278,7 +282,6 @@ fn decode_chunked_http_body(
         if out_body.len + seg_len > max_bytes { return 413; }
         out_body.append(raw_body[d_start..d_end]);
     }
-    return 400;
 }
 
 fn decode_http_body(

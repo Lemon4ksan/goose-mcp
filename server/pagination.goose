@@ -6,6 +6,7 @@ namespace mcp_server;
 
 import std;
 import json;
+import .args;
 
 const PAGINATION_INVALID_PARAMS: i32 = -32602;
 const MAX_CURSOR_LEN:            i64 = 20;
@@ -52,18 +53,15 @@ fn format_cursor(offset: i64, out: u8[..32]&) {
         return;
     }
     var rev: u8[32] = [0; 32];
-    var n:   i64    = 0;
+    var pos: i64    = 32;
     var v = offset;
-    while v > 0 && n < 32 {
-        rev[n] = ('0' + (v % 10)) as! u8;
+    while v > 0 && pos > 0 {
+        pos -= 1;
+        rev[pos] = ('0' + (v % 10)) as! u8;
         v /= 10;
-        n += 1;
     }
-    var i = n;
-    while i > 0 {
-        i -= 1;
-        out.push(rev[i]);
-    }
+    guard pos >= 0 && pos <= 32 else { return; }
+    out.append(rev[pos..]);
 }
 
 // Computes the bounded slice `[start..end)` for `total_items` and `page_size`.
@@ -109,6 +107,6 @@ fn compute_page(
 fn write_next_cursor_field(page: const PageSlice&, out: u8[>..]&) {
     if !page.has_next { return; }
     out.push(',');
-    json::format_key(out, "nextCursor");
-    json::format_string(out, page.next_cursor[..]);
+    json_write_key(out, "nextCursor");
+    json_write_string(out, page.next_cursor[..]);
 }

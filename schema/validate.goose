@@ -42,8 +42,7 @@ fn format_path_err(err_out: u8[>..]&, path: const u8[:], msg: const u8[:]) {
 fn push_path_prop(path: u8[..512]&, key: const u8[:]) {
     guard path.len + 1 < path.cap else { return; }
     path.push('.');
-    let avail = path.cap - path.len;
-    let take = if key.len < avail { key.len } else { avail };
+    let take = min(key.len, path.cap - path.len);
     if take > 0 { path.append(key[..take]); }
 }
 
@@ -53,8 +52,7 @@ fn push_path_index(path: u8[..512]&, idx: i64) {
     num_buf.push('[');
     format(num_buf, idx);
     num_buf.push(']');
-    let avail = path.cap - path.len;
-    let take = if num_buf.len < avail { num_buf.len } else { avail };
+    let take = min(num_buf.len, path.cap - path.len);
     if take > 0 { path.append(num_buf[..take]); }
 }
 
@@ -125,17 +123,17 @@ fn decode_escape_cp(text: const u8[:], pos: i64, end: i64) -> i64, i64, bool {
 
 // Counts UTF-8 code points in an unescaped slice text[start..end].
 fn count_plain_codepoints(text: const u8[:], start: i64, end: i64) -> i64 {
+    guard start >= 0 && end >= start && end <= text.len else { return -1; }
     var count: i64 = 0;
-    var i = start;
-    while i < end {
-        if (text[i] & 0xC0) != 0x80 { count += 1; }
-        i += 1;
+    for c in text[start..end] {
+        if (c & 0xC0) != 0x80 { count += 1; }
     }
     return count;
 }
 
 // Counts UTF-8 code points in an escaped JSON string body text[start..end].
 fn count_escaped_codepoints(text: const u8[:], start: i64, end: i64) -> i64 {
+    guard start >= 0 && end >= start && end <= text.len else { return -1; }
     var count: i64 = 0;
     var pos = start;
     while pos < end {
@@ -146,7 +144,7 @@ fn count_escaped_codepoints(text: const u8[:], start: i64, end: i64) -> i64 {
             continue;
         }
         let next_pos, _, ok = decode_escape_cp(text, pos + 1, end);
-        guard ok else { return -1; }
+        guard ok && next_pos > pos else { return -1; }
         pos = next_pos;
         count += 1;
     }
@@ -160,14 +158,35 @@ fn json_str_codepoints(text: const u8[:], start: i64, end: i64, escaped: bool) -
     return count_escaped_codepoints(text, start, end);
 }
 
+// Matches one JSON escape sequence at text[pos..end] against target[t_pos..], returning (next_pos, next_t_pos) or (-1, 0).
+fn match_escaped_cp(
+    text:   const u8[:],
+    pos:    i64,
+    end:    i64,
+    target: const u8[:],
+    t_pos:  i64,
+) -> i64, i64 {
+    let next_pos, cp, ok = decode_escape_cp(text, pos + 1, end);
+    guard ok && next_pos > pos else { return -1, 0; }
+    var buf: u8[4] = [0; 4];
+    let n = utf8_encode_cp(cp, buf);
+    guard n >= 1 && n <= 4 else { return -1, 0; }
+    var tp = t_pos;
+    guard tp >= 0 else { return -1, 0; }
+    for j in n {
+        guard tp < target.len && target[tp] == buf[j] else { return -1, 0; }
+        tp += 1;
+    }
+    return next_pos, tp;
+}
+
 // Checks whether decoded JSON string body text[start..end] equals target without allocating.
 fn json_str_equals(text: const u8[:], start: i64, end: i64, escaped: bool, target: const u8[:]) -> bool {
     guard start >= 0 && end >= start && end <= text.len else { return false; }
     if !escaped { return text[start..end] == target; }
 
     var pos = start;
-    var t_pos: i64   = 0;
-    var buf:   u8[4] = [0; 4];
+    var t_pos: i64 = 0;
     while pos < end {
         let c = text[pos];
         if c != '\\' {
@@ -176,14 +195,10 @@ fn json_str_equals(text: const u8[:], start: i64, end: i64, escaped: bool, targe
             pos += 1;
             continue;
         }
-        let next_pos, cp, ok = decode_escape_cp(text, pos + 1, end);
-        guard ok else { return false; }
-        let n = utf8_encode_cp(cp, buf);
-        for j in n {
-            guard t_pos < target.len && target[t_pos] == buf[j] else { return false; }
-            t_pos += 1;
-        }
-        pos = next_pos;
+        let np, ntp = match_escaped_cp(text, pos, end, target, t_pos);
+        guard np >= 0 && ntp >= 0 else { return false; }
+        pos = np;
+        t_pos = ntp;
     }
     return t_pos == target.len;
 }
@@ -206,8 +221,12 @@ fn scan_json_str_token(r: json::Reader&, path: const u8[:], err_out: u8[>..]&) -
 
 // Scans a JSON keyword literal ("true", "false", or "null") at r.pos.
 fn skip_word(r: json::Reader&, w: const u8[:]) -> bool {
-    guard r.pos + w.len <= r.text.len && r.text[r.pos..r.pos + w.len] == w else { return false; }
-    r.pos += w.len;
+    let text = r.text;
+    let pos = r.pos;
+    guard pos >= 0 && pos <= text.len else { return false; }
+    let tail = text[pos..];
+    guard tail.len >= w.len && tail[..w.len] == w else { return false; }
+    r.pos = pos + w.len;
     return true;
 }
 
@@ -305,8 +324,9 @@ fn skip_open_container(
     path:       const u8[:],
     err_out:    u8[>..]&,
 ) -> bool, bool, bool {
-    let next_depth = base_depth + top + 1;
-    if next_depth > MAX_JSON_DEPTH || top >= 64 {
+    let t = top;
+    let next_depth = base_depth + t + 1;
+    if next_depth > MAX_JSON_DEPTH || t < 0 || t >= 64 {
         format_path_err(err_out, path, "maximum JSON nesting depth (64) exceeded");
         return false, false, false;
     }
@@ -316,8 +336,8 @@ fn skip_open_container(
         r.pos += 1;
         return true, false, false;
     }
-    open[top] = is_obj;
-    top += 1;
+    open[t] = is_obj;
+    top = t + 1;
     return true, true, is_obj;
 }
 
@@ -368,7 +388,7 @@ fn skip_json_bounded(r: json::Reader&, base_depth: i32, path: const u8[:], err_o
 
 // Validates minLength and maxLength constraints on a scanned JSON string.
 fn validate_string_len(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     text:    const u8[:],
     start:   i64,
     end:     i64,
@@ -395,7 +415,7 @@ fn validate_string_len(
 
 // Validates a string value against length, const, and enum constraints.
 fn validate_string(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     r:       json::Reader&,
     path:    const u8[:],
     err_out: u8[>..]&,
@@ -420,15 +440,16 @@ fn validate_string(
 
 // Returns true if the scanned string matches at least one enum entry on node.
 fn matches_enum(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     text:    const u8[:],
     start:   i64,
     end:     i64,
     escaped: bool,
 ) -> bool {
     var cur = node.first_enum;
-    while cur >= 0 && cur < default_arena.enums.len {
-        let item = default_arena.enums[cur];
+    for _ in node.enum_count {
+        guard cur >= 0 && cur < default_arena.enums.len else { break; }
+        let item .= default_arena.enums[cur];
         if json_str_equals(text, start, end, escaped, arena_str(item.str_off, item.str_len)) {
             return true;
         }
@@ -439,7 +460,7 @@ fn matches_enum(
 
 // Validates an integer or number value against type and inclusive range bounds.
 fn validate_numeric(
-    node:        SchemaNode,
+    node:        const SchemaNode&,
     require_int: bool,
     r:           json::Reader&,
     path:        const u8[:],
@@ -482,21 +503,20 @@ fn validate_boolean(r: json::Reader&, path: const u8[:], err_out: u8[>..]&) -> b
 
 // Finds a property matching JSON key text[start..end] and returns (prop_ordinal, child_node_idx).
 fn find_object_prop(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     text:    const u8[:],
     start:   i64,
     end:     i64,
     escaped: bool,
 ) -> i32, i32 {
     var cur = node.first_prop;
-    var ordinal: i32 = 0;
-    while cur >= 0 && cur < default_arena.props.len {
-        let p = default_arena.props[cur];
+    for ordinal in node.prop_count {
+        guard cur >= 0 && cur < default_arena.props.len else { break; }
+        let p .= default_arena.props[cur];
         if json_str_equals(text, start, end, escaped, arena_str(p.name_off, p.name_len)) {
             return ordinal, p.node_idx;
         }
         cur = p.next_prop;
-        ordinal += 1;
     }
     return -1, -1;
 }
@@ -512,15 +532,15 @@ fn mark_prop_seen(seen: u64[8]&, ordinal: i32) {
 
 // Verifies every required property on node was seen in the JSON object.
 fn check_required_props(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     seen:    const u64[8]&,
     path:    u8[..512]&,
     err_out: u8[>..]&,
 ) -> bool {
     var cur = node.first_prop;
-    var ordinal: i32 = 0;
-    while cur >= 0 && cur < default_arena.props.len {
-        let p = default_arena.props[cur];
+    for ordinal in node.prop_count {
+        guard cur >= 0 && cur < default_arena.props.len else { break; }
+        let p .= default_arena.props[cur];
         if p.required && ordinal < 512 {
             let word = ordinal >> 6;
             let bit = ordinal & 63;
@@ -534,14 +554,13 @@ fn check_required_props(
             }
         }
         cur = p.next_prop;
-        ordinal += 1;
     }
     return true;
 }
 
 // Validates a single JSON object member entry.
 fn validate_object_member(
-    node:       SchemaNode,
+    node:       const SchemaNode&,
     r:          json::Reader&,
     next_depth: i32,
     seen:       u64[8]&,
@@ -556,18 +575,18 @@ fn validate_object_member(
     }
     r.pos += 1;
 
-    let ordinal, child_idx = find_object_prop(node, r.text, k_start, k_end, k_esc);
+    let text = r.text;
+    guard k_start >= 0 && k_end >= k_start && k_end <= text.len else { return false; }
+    let p_name = text[k_start..k_end];
+    let ordinal, child_idx = find_object_prop(node, text, k_start, k_end, k_esc);
     let mark = path.len;
+    push_path_prop(path, p_name);
     if ordinal >= 0 {
         mark_prop_seen(seen, ordinal);
-        let p_name = r.text[k_start..k_end];
-        push_path_prop(path, p_name);
         let ok = validate_node(child_idx, r, next_depth, path, err_out);
         path.resize(mark);
         return ok;
     }
-
-    push_path_prop(path, r.text[k_start..k_end]);
     if node.has_additional_props && !node.additional_props {
         format_path_err(err_out, path[..], "additional property not allowed");
         path.resize(mark);
@@ -580,7 +599,7 @@ fn validate_object_member(
 
 // Validates a JSON object against an Object schema node.
 fn validate_object(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     r:       json::Reader&,
     depth:   i32,
     path:    u8[..512]&,
@@ -621,7 +640,7 @@ fn validate_object(
 }
 
 // Validates minItems and maxItems bounds on an array count.
-fn check_array_bounds(node: SchemaNode, count: i64, path: const u8[:], err_out: u8[>..]&) -> bool {
+fn check_array_bounds(node: const SchemaNode&, count: i64, path: const u8[:], err_out: u8[>..]&) -> bool {
     if node.has_min_items && count < node.min_items {
         format_path_err(err_out, path, "array length below minItems");
         return false;
@@ -635,7 +654,7 @@ fn check_array_bounds(node: SchemaNode, count: i64, path: const u8[:], err_out: 
 
 // Validates elements of a non-empty JSON array and consumes its closing ']'.
 fn validate_array_elements(
-    node:       SchemaNode,
+    node:       const SchemaNode&,
     r:          json::Reader&,
     next_depth: i32,
     path:       u8[..512]&,
@@ -670,7 +689,7 @@ fn validate_array_elements(
 
 // Validates a JSON array against an Array schema node.
 fn validate_array(
-    node:    SchemaNode,
+    node:    const SchemaNode&,
     r:       json::Reader&,
     depth:   i32,
     path:    u8[..512]&,
@@ -709,7 +728,7 @@ recursive fn validate_node(
     guard node_idx >= 0 && node_idx < default_arena.nodes.len else {
         return skip_json_bounded(r, depth, path[..], err_out);
     }
-    let node = default_arena.nodes[node_idx];
+    let node .= default_arena.nodes[node_idx];
     match node.kind {
         Raw => { return skip_json_bounded(r, depth, path[..], err_out); },
         Object => { return validate_object(node, r, depth, path, err_out); },

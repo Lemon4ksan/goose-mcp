@@ -13,26 +13,62 @@ fn emit_json(s: const Schema&, out: u8[>..]&) {
     emit_node(s.root, out, 0);
 }
 
+fn is_plain_json_str(s: const u8[:]) -> bool {
+    for c in s {
+        if c < 0x20 || c == '"' || c == '\\' { return false; }
+    }
+    return true;
+}
+
+fn hex_digit(n: u8) -> u8 {
+    let d = n & 15;
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) };
+}
+
+fn write_json_str_escaped(out: u8[>..]&, s: const u8[:]) {
+    for c in s {
+        if c >= 0x20 && c != '"' && c != '\\' { out.push(c); continue; }
+        if c == '"' || c == '\\' { out.push('\\'); out.push(c); }
+        else if c == '\n' { out.append("\\n"); }
+        else if c == '\r' { out.append("\\r"); }
+        else if c == '\t' { out.append("\\t"); }
+        else if c == 8 { out.append("\\b"); }
+        else if c == 12 { out.append("\\f"); }
+        else {
+            out.append("\\u00");
+            out.push(hex_digit(c >> 4));
+            out.push(hex_digit(c));
+        }
+    }
+}
+
+fn write_json_str(out: u8[>..]&, s: const u8[:]) {
+    out.push('"');
+    if is_plain_json_str(s) { out.append(s); } else { write_json_str_escaped(out, s); }
+    out.push('"');
+}
+
 // Emits optional "description" field if present on node.
-fn emit_desc(node: SchemaNode, out: u8[>..]&) {
+fn emit_desc(node: const SchemaNode&, out: u8[>..]&) {
     guard node.desc_len > 0 else { return; }
     out.append(",\"description\":");
-    json::format_string(out, arena_str(node.desc_off, node.desc_len));
+    write_json_str(out, arena_str(node.desc_off, node.desc_len));
 }
 
 // Emits optional "default" raw JSON literal if present on node.
-fn emit_default(node: SchemaNode, out: u8[>..]&) {
+fn emit_default(node: const SchemaNode&, out: u8[>..]&) {
     guard node.has_default && node.default_len > 0 else { return; }
     out.append(",\"default\":");
     out.append(arena_str(node.default_off, node.default_len));
 }
 
 // Emits optional "required" array for object properties marked required.
-fn emit_required(node: SchemaNode, out: u8[>..]&) {
+fn emit_required(node: const SchemaNode&, out: u8[>..]&) {
     var wrote_header = false;
     var cur = node.first_prop;
-    while cur >= 0 && cur < default_arena.props.len {
-        let p = default_arena.props[cur];
+    for _ in node.prop_count {
+        guard cur >= 0 && cur < default_arena.props.len else { break; }
+        let p .= default_arena.props[cur];
         if p.required {
             if !wrote_header {
                 out.append(",\"required\":[");
@@ -40,7 +76,7 @@ fn emit_required(node: SchemaNode, out: u8[>..]&) {
             } else {
                 out.push(',');
             }
-            json::format_string(out, arena_str(p.name_off, p.name_len));
+            write_json_str(out, arena_str(p.name_off, p.name_len));
         }
         cur = p.next_prop;
     }
@@ -49,20 +85,17 @@ fn emit_required(node: SchemaNode, out: u8[>..]&) {
     }
 }
 
-// Emits a single numeric bound value, preferring integer formatting when exact on integer schemas.
-fn emit_bound_num(v: f64, prefer_int: bool, out: u8[>..]&) {
-    if prefer_int && v >= -9007199254740992.0 && v <= 9007199254740992.0 {
-        let iv = v as! i64;
-        if iv == v {
-            json::format_int(out, iv);
-            return;
-        }
-    }
-    json::format_number(out, v);
+// Emits v as an integer if prefer_int is true and v is an exact i64; returns true if emitted.
+fn try_emit_exact_int(v: f64, prefer_int: bool, out: u8[>..]&) -> bool {
+    guard prefer_int && v >= -9007199254740992.0 && v <= 9007199254740992.0 else { return false; }
+    let iv = v as! i64;
+    guard iv == v else { return false; }
+    json::format_int(out, iv);
+    return true;
 }
 
 // Emits a string schema node.
-fn emit_string(node: SchemaNode, out: u8[>..]&) {
+fn emit_string(node: const SchemaNode&, out: u8[>..]&) {
     out.append("{\"type\":\"string\"");
     emit_desc(node, out);
     if node.has_min_len {
@@ -75,17 +108,18 @@ fn emit_string(node: SchemaNode, out: u8[>..]&) {
     }
     if node.has_const {
         out.append(",\"const\":");
-        json::format_string(out, arena_str(node.const_off, node.const_len));
+        write_json_str(out, arena_str(node.const_off, node.const_len));
     }
     if node.has_enum {
         out.append(",\"enum\":[");
         var cur = node.first_enum;
         var first = true;
-        while cur >= 0 && cur < default_arena.enums.len {
-            let item = default_arena.enums[cur];
+        for _ in node.enum_count {
+            guard cur >= 0 && cur < default_arena.enums.len else { break; }
+            let item .= default_arena.enums[cur];
             if !first { out.push(','); }
             first = false;
-            json::format_string(out, arena_str(item.str_off, item.str_len));
+            write_json_str(out, arena_str(item.str_off, item.str_len));
             cur = item.next_item;
         }
         out.push(']');
@@ -95,25 +129,29 @@ fn emit_string(node: SchemaNode, out: u8[>..]&) {
 }
 
 // Emits an integer or number schema node.
-fn emit_numeric(node: SchemaNode, type_name: const u8[:], prefer_int: bool, out: u8[>..]&) {
+fn emit_numeric(node: const SchemaNode&, type_name: const u8[:], prefer_int: bool, out: u8[>..]&) {
     out.append("{\"type\":\"");
     out.append(type_name);
     out.push('"');
     emit_desc(node, out);
     if node.has_min {
         out.append(",\"minimum\":");
-        emit_bound_num(node.min_val, prefer_int, out);
+        if !try_emit_exact_int(node.min_val, prefer_int, out) {
+            json::format_number(out, node.min_val);
+        }
     }
     if node.has_max {
         out.append(",\"maximum\":");
-        emit_bound_num(node.max_val, prefer_int, out);
+        if !try_emit_exact_int(node.max_val, prefer_int, out) {
+            json::format_number(out, node.max_val);
+        }
     }
     emit_default(node, out);
     out.push('}');
 }
 
 // Emits a boolean schema node.
-fn emit_boolean(node: SchemaNode, out: u8[>..]&) {
+fn emit_boolean(node: const SchemaNode&, out: u8[>..]&) {
     out.append("{\"type\":\"boolean\"");
     emit_desc(node, out);
     emit_default(node, out);
@@ -121,18 +159,20 @@ fn emit_boolean(node: SchemaNode, out: u8[>..]&) {
 }
 
 // Emits an object schema node and its child properties.
-fn emit_object(node: SchemaNode, out: u8[>..]&, depth: i32) {
+fn emit_object(node: const SchemaNode&, out: u8[>..]&, depth: i32) {
     out.append("{\"type\":\"object\"");
     emit_desc(node, out);
     if node.prop_count > 0 {
         out.append(",\"properties\":{");
         var cur = node.first_prop;
         var first = true;
-        while cur >= 0 && cur < default_arena.props.len {
-            let p = default_arena.props[cur];
+        for _ in node.prop_count {
+            guard cur >= 0 && cur < default_arena.props.len else { break; }
+            let p .= default_arena.props[cur];
             if !first { out.push(','); }
             first = false;
-            json::format_key(out, arena_str(p.name_off, p.name_len));
+            write_json_str(out, arena_str(p.name_off, p.name_len));
+            out.push(':');
             emit_node(p.node_idx, out, depth + 1);
             cur = p.next_prop;
         }
@@ -148,7 +188,7 @@ fn emit_object(node: SchemaNode, out: u8[>..]&, depth: i32) {
 }
 
 // Emits an array schema node and its items schema.
-fn emit_array(node: SchemaNode, out: u8[>..]&, depth: i32) {
+fn emit_array(node: const SchemaNode&, out: u8[>..]&, depth: i32) {
     out.append("{\"type\":\"array\"");
     emit_desc(node, out);
     if node.elem_node >= 0 {
@@ -171,7 +211,7 @@ fn emit_array(node: SchemaNode, out: u8[>..]&, depth: i32) {
 recursive fn emit_node(node_idx: i32, out: u8[>..]&, depth: i32) {
     guard depth <= MAX_JSON_DEPTH else { out.append("{}"); return; }
     guard node_idx >= 0 && node_idx < default_arena.nodes.len else { out.append("{}"); return; }
-    let node = default_arena.nodes[node_idx];
+    let node .= default_arena.nodes[node_idx];
     match node.kind {
         Raw => {
             let raw_s = arena_str(node.raw_off, node.raw_len);

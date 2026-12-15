@@ -84,12 +84,13 @@ fn strip_trailing_cr(buf: u8[>..]&) {
 // Appends raw input bytes into the reader's pending unparsed tail buffer.
 fn feed_stdio_bytes(r: StdioLineReader&, chunk: const u8[:]) {
     guard chunk.len > 0 else { return; }
-    if r.tail_pos >= r.tail_buf.len {
+    let pos = r.tail_pos;
+    if pos < 0 || pos >= r.tail_buf.len {
         r.tail_buf.clear();
         r.tail_pos = 0;
-    } else if r.tail_pos > 4096 {
+    } else if pos > 4096 {
         var rem: u8[>..] = [];
-        rem.append(r.tail_buf[r.tail_pos..]);
+        rem.append(r.tail_buf[pos..]);
         r.tail_buf.clear();
         r.tail_buf.append(rem[..]);
         r.tail_pos = 0;
@@ -101,22 +102,31 @@ fn mark_stdio_eof(r: StdioLineReader&) {
     r.eof = true;
 }
 
+fn finish_scanned_line(r: StdioLineReader&, out_line: u8[>..]&) -> StdioLineStatus {
+    if r.discarding {
+        r.discarding = false;
+        r.line_buf.clear();
+        return StdioLineStatus.Oversized;
+    }
+    strip_trailing_cr(r.line_buf);
+    out_line.clear();
+    out_line.append(r.line_buf[..]);
+    r.line_buf.clear();
+    return StdioLineStatus.Line;
+}
+
 fn scan_tail_for_newline(r: StdioLineReader&, max_bytes: i64, out_line: u8[>..]&) -> StdioLineStatus {
     let limit = if max_bytes > 0 { max_bytes } else { mcp_wire::DEFAULT_MAX_MESSAGE_BYTES };
-    while r.tail_pos < r.tail_buf.len {
-        let b = r.tail_buf[r.tail_pos];
-        r.tail_pos += 1;
+    let start = r.tail_pos;
+    guard start >= 0 && start <= r.tail_buf.len else {
+        r.tail_buf.clear();
+        r.tail_pos = 0;
+        return StdioLineStatus.None;
+    }
+    for b, off in r.tail_buf[start..] {
         if b == '\n' {
-            if r.discarding {
-                r.discarding = false;
-                r.line_buf.clear();
-                return StdioLineStatus.Oversized;
-            }
-            strip_trailing_cr(r.line_buf);
-            out_line.clear();
-            out_line.append(r.line_buf[..]);
-            r.line_buf.clear();
-            return StdioLineStatus.Line;
+            r.tail_pos = start + off + 1;
+            return finish_scanned_line(r, out_line);
         }
         if r.discarding { continue; }
         if r.line_buf.len >= limit {
@@ -126,10 +136,8 @@ fn scan_tail_for_newline(r: StdioLineReader&, max_bytes: i64, out_line: u8[>..]&
         }
         r.line_buf.push(b);
     }
-    if r.tail_pos >= r.tail_buf.len {
-        r.tail_buf.clear();
-        r.tail_pos = 0;
-    }
+    r.tail_buf.clear();
+    r.tail_pos = 0;
     return StdioLineStatus.None;
 }
 
@@ -177,11 +185,15 @@ fn push_deferred_stdio_frame(r: StdioLineReader&, frame: const u8[:]) {
 
 fn pop_deferred_stdio_frame(r: StdioLineReader&, out: u8[>..]&) -> bool {
     out.clear();
-    guard r.deferred_head >= 0 && r.deferred_head < r.deferred_spans.len else { return false; }
-    let sp = r.deferred_spans[r.deferred_head];
-    r.deferred_head += 1;
-    if sp.len > 0 && sp.off >= 0 && sp.off + sp.len <= r.deferred_data.len {
-        out.append(r.deferred_data[sp.off..sp.off + sp.len]);
+    let head = r.deferred_head;
+    guard head >= 0 && head < r.deferred_spans.len else { return false; }
+    let sp = r.deferred_spans[head];
+    r.deferred_head = head + 1;
+    let off = sp.off;
+    let len = sp.len;
+    let end = off + len;
+    if len > 0 && off >= 0 && end >= off && end <= r.deferred_data.len {
+        out.append(r.deferred_data[off..end]);
     }
     if r.deferred_head >= r.deferred_spans.len {
         r.deferred_data.clear();
@@ -203,10 +215,9 @@ fn emit_stdio_oversized_error() {
 }
 
 fn init_stdio_pump_reader(tmp_reader: StdioLineReader&) {
-    if stdio_global_reader.tail_pos < stdio_global_reader.tail_buf.len {
-        tmp_reader.tail_buf.append(
-            stdio_global_reader.tail_buf[stdio_global_reader.tail_pos..],
-        );
+    let pos = stdio_global_reader.tail_pos;
+    if pos >= 0 && pos < stdio_global_reader.tail_buf.len {
+        tmp_reader.tail_buf.append(stdio_global_reader.tail_buf[pos..]);
         stdio_global_reader.tail_pos = stdio_global_reader.tail_buf.len;
     }
     if stdio_global_reader.eof {
@@ -215,8 +226,9 @@ fn init_stdio_pump_reader(tmp_reader: StdioLineReader&) {
 }
 
 fn flush_stdio_pump_reader(tmp_reader: const StdioLineReader&) {
-    if tmp_reader.tail_pos < tmp_reader.tail_buf.len {
-        stdio_global_reader.tail_buf.append(tmp_reader.tail_buf[tmp_reader.tail_pos..]);
+    let pos = tmp_reader.tail_pos;
+    if pos >= 0 && pos < tmp_reader.tail_buf.len {
+        stdio_global_reader.tail_buf.append(tmp_reader.tail_buf[pos..]);
     }
     if tmp_reader.eof {
         stdio_global_reader.eof = true;

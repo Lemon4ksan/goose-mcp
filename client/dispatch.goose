@@ -247,13 +247,15 @@ struct StrRef {
 }
 
 fn resolve_ref(sr: StrRef, src: const u8[:], scratch: const u8[:]) -> const u8[:] {
-    if sr.end <= sr.start { return ""; }
+    let s = sr.start;
+    let e = sr.end;
+    if e <= s { return ""; }
     if sr.is_scratch {
-        guard sr.start >= 0 && sr.end <= scratch.len else { return ""; }
-        return scratch[sr.start..sr.end];
+        guard s >= 0 && e <= scratch.len else { return ""; }
+        return scratch[s..e];
     }
-    guard sr.start >= 0 && sr.end <= src.len else { return ""; }
-    return src[sr.start..sr.end];
+    guard s >= 0 && e <= src.len else { return ""; }
+    return src[s..e];
 }
 
 fn has_backslash(s: const u8[:]) -> bool {
@@ -263,22 +265,61 @@ fn has_backslash(s: const u8[:]) -> bool {
     return false;
 }
 
-fn decode_key(raw_k: const u8[:], buf: u8[..64]&) -> const u8[:] {
-    if !has_backslash(raw_k) { return raw_k; }
-    guard raw_k.len <= 256 else { return ""; }
+fn decode_escaped_key(text: const u8[:], start: i64, end: i64, buf: u8[..64]&) -> bool {
+    guard start >= 0 && end >= start && end <= text.len else { return false; }
     var tmp: u8[>..] = [];
-    let dec, ok = json::decode_string(raw_k, 0, raw_k.len, tmp);
-    guard ok && dec.len <= 64 else { return ""; }
+    let dec, ok = json::decode_string(text, start, end, tmp);
+    guard ok else { return false; }
     buf.clear();
-    buf.append(dec);
-    return buf[..];
+    if dec.len <= 64 {
+        buf.append(dec);
+    }
+    return true;
+}
+
+fn read_member_key_span(r: json::Reader&) -> i64, i64, bool, bool {
+    if r.peek() != '"' { r.fail("expected a key"); return 0, 0, false, false; }
+    let start = r.pos + 1;
+    let end, escaped = json::scan_string(r.text, start);
+    guard start >= 0 && end >= start && end < r.text.len else {
+        r.fail("bad string");
+        return 0, 0, false, false;
+    }
+    r.pos = end + 1;
+    if r.peek() != ':' { r.fail("expected ':'"); return 0, 0, false, false; }
+    r.pos++;
+    return start, end, escaped, true;
+}
+
+fn each_json_member<F>(r: json::Reader&) {
+    if r.peek() != '{' { r.fail("expected '{'"); return; }
+    r.pos++;
+    if r.peek() == '}' { r.pos++; return; }
+    loop {
+        let start, end, escaped, ok = read_member_key_span(r);
+        guard ok && start >= 0 && end >= start && end <= r.text.len else { return; }
+        if escaped {
+            var kbuf: u8[..64] = [];
+            guard decode_escaped_key(r.text, start, end, kbuf) else {
+                r.fail("bad escape");
+                return;
+            }
+            F(kbuf[..]);
+        } else {
+            F(r.text[start..end]);
+        }
+        let c = r.peek();
+        if c == ',' { r.pos++; continue; }
+        if c == '}' { r.pos++; } else { r.fail("expected ',' or '}'"); }
+        return;
+    }
 }
 
 fn read_str_ref(r: json::Reader&, scratch: u8[>..]&) -> StrRef, bool {
     guard r.peek() == '"' else { r.skip(); return StrRef { .. }, false; }
     let start = r.pos + 1;
     let end, escaped = json::scan_string(r.text, start);
-    guard end >= start && end < r.text.len else { r.fail("bad string"); return StrRef { .. }, false; }
+    guard start >= 0 && end >= start && end < r.text.len else { r.fail("bad string"); return StrRef { .. }, false; }
     r.pos = end + 1;
     if !escaped {
         return StrRef { is_scratch: false, start: start, end: end }, true;
@@ -298,7 +339,7 @@ fn read_bounded_into<B>(r: json::Reader&, dst: B&) -> bool {
     guard r.peek() == '"' else { r.skip(); return false; }
     let start = r.pos + 1;
     let end, escaped = json::scan_string(r.text, start);
-    guard end >= start && end < r.text.len else { r.fail("bad string"); return false; }
+    guard start >= 0 && end >= start && end < r.text.len else { r.fail("bad string"); return false; }
     r.pos = end + 1;
     if !escaped {
         return mcp_types::copy_bounded(dst, r.text[start..end]);
@@ -321,7 +362,7 @@ fn read_raw_offsets(r: json::Reader&) -> i64, i64, bool {
 
 fn read_raw_value(r: json::Reader&) -> const u8[:] {
     let s0, s1, ok = read_raw_offsets(r);
-    guard ok else { return ""; }
+    guard ok && s0 >= 0 && s1 >= s0 && s1 <= r.text.len else { return ""; }
     return r.text[s0..s1];
 }
 
@@ -416,9 +457,8 @@ fn apply_annotations_member(r: json::Reader&, scratch: u8[>..]&, k: const u8[:],
 fn parse_annotations(r: json::Reader&, scratch: u8[>..]&) -> AnnSpans {
     var ann = AnnSpans { has: true, .. };
     guard r.peek() == '{' else { r.skip(); ann.has = false; return ann; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_annotations_member(r, scratch, decode_key(raw_k, kbuf), ann);
+    each_json_member(r) { k =>
+        apply_annotations_member(r, scratch, k, ann);
     };
     return ann;
 }
@@ -450,9 +490,7 @@ struct ContentBlockSpan {
 
 fn parse_embedded_res_obj(r: json::Reader&, scratch: u8[>..]&, sp: ContentBlockSpan&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "uri" { read_str_into_ref(r, scratch, sp.uri); }
         else if k == "mimeType" { read_str_into_ref(r, scratch, sp.mime); }
         else if k == "text" { sp.is_blob = false; read_str_into_ref(r, scratch, sp.text_or_data); }
@@ -493,9 +531,8 @@ fn apply_content_member(r: json::Reader&, scratch: u8[>..]&, k: const u8[:], sp:
 fn parse_content_span(r: json::Reader&, scratch: u8[>..]&) -> ContentBlockSpan, bool {
     var sp = ContentBlockSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp, false; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_content_member(r, scratch, decode_key(raw_k, kbuf), sp);
+    each_json_member(r) { k =>
+        apply_content_member(r, scratch, k, sp);
     };
     return sp, r.error.len == 0;
 }
@@ -576,9 +613,8 @@ fn apply_task_member(r: json::Reader&, k: const u8[:], info: TaskInfo&) {
 fn parse_task_obj(r: json::Reader&) -> TaskInfo, bool {
     var info = TaskInfo { .. };
     guard r.peek() == '{' else { r.skip(); return info, false; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_task_member(r, decode_key(raw_k, kbuf), info);
+    each_json_member(r) { k =>
+        apply_task_member(r, k, info);
     };
     return info, r.error.len == 0;
 }
@@ -587,9 +623,8 @@ fn parse_task_obj(r: json::Reader&) -> TaskInfo, bool {
 
 fn parse_bool_flag_obj(r: json::Reader&, key: const u8[:], flag: bool&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        if decode_key(raw_k, kbuf) == key {
+    each_json_member(r) { k =>
+        if k == key {
             let v, ok = read_bool_ok(r);
             if ok { flag = v; }
         } else {
@@ -601,9 +636,7 @@ fn parse_bool_flag_obj(r: json::Reader&, key: const u8[:], flag: bool&) {
 fn parse_resources_cap(r: json::Reader&, cap: mcp_types::ResourcesCapability&) {
     cap.enabled = true;
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "subscribe" {
             let v, ok = read_bool_ok(r);
             if ok { cap.subscribe = v; }
@@ -619,15 +652,11 @@ fn parse_resources_cap(r: json::Reader&, cap: mcp_types::ResourcesCapability&) {
 fn parse_server_tasks_cap(r: json::Reader&, cap: mcp_types::TasksCapability&) {
     cap.enabled = true;
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "list" { cap.list = true; r.skip(); }
         else if k == "cancel" { cap.cancel = true; r.skip(); }
         else if k == "requests" && r.peek() == '{' {
-            r.each_member() { sub_k =>
-                var sk: u8[..64] = [];
-                let dk = decode_key(sub_k, sk);
+            each_json_member(r) { dk =>
                 if dk == "tools" { cap.tool_call = true; }
                 r.skip();
             };
@@ -639,17 +668,17 @@ fn parse_server_tasks_cap(r: json::Reader&, cap: mcp_types::TasksCapability&) {
 
 fn parse_server_caps(r: json::Reader&, caps: mcp_types::ServerCapabilities&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "tools" {
-            caps.tools.enabled = true;
-            parse_bool_flag_obj(r, "listChanged", caps.tools.list_changed);
+            let tools .= caps.tools;
+            tools.enabled = true;
+            parse_bool_flag_obj(r, "listChanged", tools.list_changed);
         } else if k == "resources" {
             parse_resources_cap(r, caps.resources);
         } else if k == "prompts" {
-            caps.prompts.enabled = true;
-            parse_bool_flag_obj(r, "listChanged", caps.prompts.list_changed);
+            let prompts .= caps.prompts;
+            prompts.enabled = true;
+            parse_bool_flag_obj(r, "listChanged", prompts.list_changed);
         } else if k == "logging" {
             caps.logging.enabled = true;
             r.skip();
@@ -666,9 +695,7 @@ fn parse_server_caps(r: json::Reader&, caps: mcp_types::ServerCapabilities&) {
 
 fn parse_server_info(c: Client&, r: json::Reader&, scratch: u8[>..]&, website_sr: StrRef&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "name" { read_bounded_into(r, c.server_name); }
         else if k == "title" { read_bounded_into(r, c.server_title); }
         else if k == "version" { read_bounded_into(r, c.server_version); }
@@ -697,9 +724,7 @@ fn handle_initialize_resp<F: fn(ClientEvent)>(
     c.server_instructions.clear();
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "protocolVersion" {
                 var vbuf: u8[..32] = [];
                 has_ver = read_bounded_into(r, vbuf);
@@ -792,9 +817,8 @@ fn parse_tool_annotations(
     ann_title: StrRef&,
 ) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_tool_ann_member(r, scratch, decode_key(raw_k, kbuf), ann, ann_title);
+    each_json_member(r) { k =>
+        apply_tool_ann_member(r, scratch, k, ann, ann_title);
     };
 }
 
@@ -807,9 +831,8 @@ fn read_task_support_field(r: json::Reader&, ts: mcp_types::TaskSupport&) {
 
 fn parse_tool_execution(r: json::Reader&, ts: mcp_types::TaskSupport&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        if decode_key(raw_k, kbuf) == "taskSupport" {
+    each_json_member(r) { k =>
+        if k == "taskSupport" {
             read_task_support_field(r, ts);
         } else {
             r.skip();
@@ -818,31 +841,31 @@ fn parse_tool_execution(r: json::Reader&, ts: mcp_types::TaskSupport&) {
 }
 
 fn apply_tool_item_member(r: json::Reader&, scratch: u8[>..]&, k: const u8[:], sp: ToolItemSpan&) {
-    if k == "name" { read_bounded_into(r, sp.info.name); return; }
+    let info .= sp.info;
+    if k == "name" { read_bounded_into(r, info.name); return; }
     if k == "title" { read_str_into_ref(r, scratch, sp.title); return; }
     if k == "description" { read_str_into_ref(r, scratch, sp.desc); return; }
-    if k == "inputSchema" { sp.info.input_schema_json = read_raw_value(r); return; }
+    if k == "inputSchema" { info.input_schema_json = read_raw_value(r); return; }
     if k == "outputSchema" {
-        sp.info.has_output_schema = true;
-        sp.info.output_schema_json = read_raw_value(r);
+        info.has_output_schema = true;
+        info.output_schema_json = read_raw_value(r);
         return;
     }
     if k == "annotations" {
-        sp.info.has_annotations = true;
-        parse_tool_annotations(r, scratch, sp.info.annotations, sp.ann_title);
+        info.has_annotations = true;
+        parse_tool_annotations(r, scratch, info.annotations, sp.ann_title);
         return;
     }
-    if k == "execution" { parse_tool_execution(r, sp.info.task_support); return; }
-    if k == "taskSupport" { read_task_support_field(r, sp.info.task_support); return; }
+    if k == "execution" { parse_tool_execution(r, info.task_support); return; }
+    if k == "taskSupport" { read_task_support_field(r, info.task_support); return; }
     r.skip();
 }
 
 fn parse_tool_item(r: json::Reader&, scratch: u8[>..]&) -> ToolItemSpan {
     var sp = ToolItemSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_tool_item_member(r, scratch, decode_key(raw_k, kbuf), sp);
+    each_json_member(r) { k =>
+        apply_tool_item_member(r, scratch, k, sp);
     };
     return sp;
 }
@@ -855,9 +878,7 @@ fn handle_list_tools_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const u
     var next_cur: u8[..32] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "tools" && r.peek() == '[' {
                 r.each_element() {
                     spans.push(parse_tool_item(r, scratch));
@@ -875,12 +896,13 @@ fn handle_list_tools_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const u
         return;
     }
 
+    let sc = scratch[..];
     var tools_vec: ToolInfo[>..] = [];
     for &sp in spans {
-        var info = sp.info;
-        info.title = resolve_ref(sp.title, json, scratch[..]);
-        info.description = resolve_ref(sp.desc, json, scratch[..]);
-        info.annotations.title = resolve_ref(sp.ann_title, json, scratch[..]);
+        var info = copy(sp.info);
+        info.title = resolve_ref(sp.title, json, sc);
+        info.description = resolve_ref(sp.desc, json, sc);
+        info.annotations.title = resolve_ref(sp.ann_title, json, sc);
         tools_vec.push(info);
     }
     let res = ListToolsResult {
@@ -955,12 +977,11 @@ fn parse_call_tool_result(
     var struct_s1: i64 = 0;
 
     guard r.peek() == '{' else { return false, false; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
+    each_json_member(r) { k =>
         apply_call_tool_member(
             r,
             scratch,
-            decode_key(raw_k, kbuf),
+            k,
             blk_spans,
             out,
             struct_s0,
@@ -984,9 +1005,8 @@ fn try_extract_task_wrapper(json: const u8[:], task_out: TaskInfo&) -> bool {
     var found = false;
     var ok_task = false;
     guard r.peek() == '{' else { return false; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        if decode_key(raw_k, kbuf) == "task" {
+    each_json_member(r) { k =>
+        if k == "task" {
             found = true;
             task_out, ok_task = parse_task_obj(r);
         } else {
@@ -1029,17 +1049,16 @@ struct ResItemSpan {
 fn parse_resource_item(r: json::Reader&, scratch: u8[>..]&) -> ResItemSpan {
     var sp = ResItemSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
-        if k == "uri" { read_bounded_into(r, sp.info.uri); }
-        else if k == "name" { read_bounded_into(r, sp.info.name); }
+    each_json_member(r) { k =>
+        let info .= sp.info;
+        if k == "uri" { read_bounded_into(r, info.uri); }
+        else if k == "name" { read_bounded_into(r, info.name); }
         else if k == "title" { read_str_into_ref(r, scratch, sp.title); }
         else if k == "description" { read_str_into_ref(r, scratch, sp.desc); }
         else if k == "mimeType" { read_str_into_ref(r, scratch, sp.mime); }
         else if k == "size" {
             let sz, ok = read_int_ok(r);
-            if ok { sp.info.has_size = true; sp.info.size = sz; }
+            if ok { info.has_size = true; info.size = sz; }
         } else {
             r.skip();
         }
@@ -1055,9 +1074,7 @@ fn handle_list_resources_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: con
     var next_cur: u8[..32] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "resources" && r.peek() == '[' {
                 r.each_element() { spans.push(parse_resource_item(r, scratch)); };
             } else if k == "nextCursor" {
@@ -1073,12 +1090,13 @@ fn handle_list_resources_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: con
         return;
     }
 
+    let sc = scratch[..];
     var resources_vec: ResourceInfo[>..] = [];
     for &sp in spans {
-        var info = sp.info;
-        info.title = resolve_ref(sp.title, json, scratch[..]);
-        info.description = resolve_ref(sp.desc, json, scratch[..]);
-        info.mime_type = resolve_ref(sp.mime, json, scratch[..]);
+        var info = copy(sp.info);
+        info.title = resolve_ref(sp.title, json, sc);
+        info.description = resolve_ref(sp.desc, json, sc);
+        info.mime_type = resolve_ref(sp.mime, json, sc);
         resources_vec.push(info);
     }
     let res = ListResourcesResult {
@@ -1101,9 +1119,7 @@ struct ResContentSpan {
 fn parse_res_content_item(r: json::Reader&, scratch: u8[>..]&) -> ResContentSpan {
     var sp = ResContentSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "uri" { read_str_into_ref(r, scratch, sp.uri); }
         else if k == "mimeType" { read_str_into_ref(r, scratch, sp.mime); }
         else if k == "text" { sp.is_blob = false; read_str_into_ref(r, scratch, sp.body); }
@@ -1119,9 +1135,8 @@ fn handle_read_resource_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: cons
     var spans:   ResContentSpan[>..] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            if decode_key(raw_k, kbuf) == "contents" && r.peek() == '[' {
+        each_json_member(r) { k =>
+            if k == "contents" && r.peek() == '[' {
                 r.each_element() { spans.push(parse_res_content_item(r, scratch)); };
             } else {
                 r.skip();
@@ -1134,11 +1149,12 @@ fn handle_read_resource_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: cons
         return;
     }
 
+    let sc = scratch[..];
     var contents_vec: mcp_types::ResourceContent[>..] = [];
     for &sp in spans {
-        let uri = resolve_ref(sp.uri, json, scratch[..]);
-        let mime = resolve_ref(sp.mime, json, scratch[..]);
-        let body = resolve_ref(sp.body, json, scratch[..]);
+        let uri = resolve_ref(sp.uri, json, sc);
+        let mime = resolve_ref(sp.mime, json, sc);
+        let body = resolve_ref(sp.body, json, sc);
         if sp.is_blob {
             contents_vec.push(mcp_types::blob_resource_content(uri, mime, body));
         } else {
@@ -1160,11 +1176,10 @@ struct TmplItemSpan {
 fn parse_template_item(r: json::Reader&, scratch: u8[>..]&) -> TmplItemSpan {
     var sp = TmplItemSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
-        if k == "uriTemplate" { read_bounded_into(r, sp.info.uri_template); }
-        else if k == "name" { read_bounded_into(r, sp.info.name); }
+    each_json_member(r) { k =>
+        let info .= sp.info;
+        if k == "uriTemplate" { read_bounded_into(r, info.uri_template); }
+        else if k == "name" { read_bounded_into(r, info.name); }
         else if k == "title" { read_str_into_ref(r, scratch, sp.title); }
         else if k == "description" { read_str_into_ref(r, scratch, sp.desc); }
         else if k == "mimeType" { read_str_into_ref(r, scratch, sp.mime); }
@@ -1181,9 +1196,7 @@ fn handle_list_templates_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: con
     var next_cur: u8[..32] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "resourceTemplates" && r.peek() == '[' {
                 r.each_element() { spans.push(parse_template_item(r, scratch)); };
             } else if k == "nextCursor" {
@@ -1203,12 +1216,13 @@ fn handle_list_templates_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: con
         return;
     }
 
+    let sc = scratch[..];
     var tmpls_vec: ResourceTemplateInfo[>..] = [];
     for &sp in spans {
-        var info = sp.info;
-        info.title = resolve_ref(sp.title, json, scratch[..]);
-        info.description = resolve_ref(sp.desc, json, scratch[..]);
-        info.mime_type = resolve_ref(sp.mime, json, scratch[..]);
+        var info = copy(sp.info);
+        info.title = resolve_ref(sp.title, json, sc);
+        info.description = resolve_ref(sp.desc, json, sc);
+        info.mime_type = resolve_ref(sp.mime, json, sc);
         tmpls_vec.push(info);
     }
     let res = ListResourceTemplatesResult {
@@ -1238,9 +1252,7 @@ struct PromptItemSpan {
 fn parse_prompt_arg(r: json::Reader&, scratch: u8[>..]&) -> PromptArgSpan {
     var sp = PromptArgSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "name" { read_bounded_into(r, sp.name); }
         else if k == "title" { read_str_into_ref(r, scratch, sp.title); }
         else if k == "description" { read_str_into_ref(r, scratch, sp.desc); }
@@ -1257,9 +1269,7 @@ fn parse_prompt_arg(r: json::Reader&, scratch: u8[>..]&) -> PromptArgSpan {
 fn parse_prompt_item(r: json::Reader&, scratch: u8[>..]&) -> PromptItemSpan {
     var sp = PromptItemSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "name" { read_bounded_into(r, sp.name); }
         else if k == "title" { read_str_into_ref(r, scratch, sp.title); }
         else if k == "description" { read_str_into_ref(r, scratch, sp.desc); }
@@ -1304,9 +1314,7 @@ fn handle_list_prompts_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const
     var next_cur: u8[..32] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "prompts" && r.peek() == '[' {
                 r.each_element() { spans.push(parse_prompt_item(r, scratch)); };
             } else if k == "nextCursor" {
@@ -1322,9 +1330,10 @@ fn handle_list_prompts_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const
         return;
     }
 
+    let sc = scratch[..];
     var prompts_vec: PromptInfo[>..] = [];
     for &sp in spans {
-        prompts_vec.push(resolve_prompt_item(sp, json, scratch[..]));
+        prompts_vec.push(resolve_prompt_item(sp, json, sc));
     }
     let res = ListPromptsResult {
         id:              id,
@@ -1344,9 +1353,7 @@ struct PromptMsgSpan {
 fn parse_prompt_msg(r: json::Reader&, scratch: u8[>..]&) -> PromptMsgSpan {
     var sp = PromptMsgSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "role" {
             var rbuf: u8[..32] = [];
             if read_bounded_into(r, rbuf) {
@@ -1369,9 +1376,7 @@ fn handle_get_prompt_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const u
     var msg_spans: PromptMsgSpan[>..] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "description" { read_str_into_ref(r, scratch, desc_sr); }
             else if k == "messages" && r.peek() == '[' {
                 r.each_element() { msg_spans.push(parse_prompt_msg(r, scratch)); };
@@ -1446,9 +1451,8 @@ fn parse_completion_obj(
     has_more:  bool&,
 ) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_completion_member(r, scratch, decode_key(raw_k, kbuf), val_refs, has_total, total, has_more);
+    each_json_member(r) { k =>
+        apply_completion_member(r, scratch, k, val_refs, has_total, total, has_more);
     };
 }
 
@@ -1461,9 +1465,8 @@ fn handle_complete_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const u8[
     var has_more = false;
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            if decode_key(raw_k, kbuf) == "completion" {
+        each_json_member(r) { k =>
+            if k == "completion" {
                 parse_completion_obj(r, scratch, val_refs, has_total, total, has_more);
             } else {
                 r.skip();
@@ -1493,9 +1496,7 @@ fn handle_list_tasks_resp<F: fn(ClientEvent)>(id: mcp_wire::RpcId, json: const u
     var tasks_vec: TaskInfo[>..] = [];
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "tasks" && r.peek() == '[' {
                 r.each_element() {
                     let info, ok_t = parse_task_obj(r);
@@ -1667,9 +1668,8 @@ fn handle_progress_notif<F: fn(ClientEvent)>(params: const u8[:]) {
     var msg_sr = StrRef { .. };
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            apply_progress_member(r, scratch, decode_key(raw_k, kbuf), notif, msg_sr);
+        each_json_member(r) { k =>
+            apply_progress_member(r, scratch, k, notif, msg_sr);
         };
     }
 
@@ -1706,9 +1706,8 @@ fn handle_log_notif<F: fn(ClientEvent)>(params: const u8[:]) {
     var logger_sr = StrRef { .. };
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            apply_log_member(r, scratch, decode_key(raw_k, kbuf), ev, logger_sr);
+        each_json_member(r) { k =>
+            apply_log_member(r, scratch, k, ev, logger_sr);
         };
     }
 
@@ -1724,9 +1723,8 @@ fn handle_resource_updated_notif<F: fn(ClientEvent)>(params: const u8[:]) {
     var uri_sr = StrRef { .. };
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            if decode_key(raw_k, kbuf) == "uri" {
+        each_json_member(r) { k =>
+            if k == "uri" {
                 read_str_into_ref(r, scratch, uri_sr);
             } else {
                 r.skip();
@@ -1746,9 +1744,7 @@ fn handle_cancelled_notif<F: fn(ClientEvent)>(params: const u8[:]) {
     var reason_sr = StrRef { .. };
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            let k = decode_key(raw_k, kbuf);
+        each_json_member(r) { k =>
             if k == "requestId" { read_rpc_id_into(r, ev.request_id); }
             else if k == "reason" { read_str_into_ref(r, scratch, reason_sr); }
             else { r.skip(); }
@@ -1819,9 +1815,7 @@ struct SamplingSpans {
 fn parse_sampling_msg(r: json::Reader&, scratch: u8[>..]&) -> SamplingMsgSpan {
     var sp = SamplingMsgSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "role" {
             var rbuf: u8[..32] = [];
             if read_bounded_into(r, rbuf) {
@@ -1840,9 +1834,7 @@ fn parse_sampling_msg(r: json::Reader&, scratch: u8[>..]&) -> SamplingMsgSpan {
 fn parse_sampling_tool(r: json::Reader&, scratch: u8[>..]&) -> SamplingToolSpan {
     var sp = SamplingToolSpan { .. };
     guard r.peek() == '{' else { r.skip(); return sp; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        let k = decode_key(raw_k, kbuf);
+    each_json_member(r) { k =>
         if k == "name" { read_bounded_into(r, sp.name); }
         else if k == "description" { read_str_into_ref(r, scratch, sp.desc); }
         else if k == "inputSchema" { sp.input_schema_json = read_raw_value(r); }
@@ -1853,9 +1845,8 @@ fn parse_sampling_tool(r: json::Reader&, scratch: u8[>..]&) -> SamplingToolSpan 
 
 fn parse_model_hint_item(r: json::Reader&, scratch: u8[>..]&, hints: StrRef[..8]&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { hk =>
-        var hkb: u8[..64] = [];
-        if decode_key(hk, hkb) == "name" && hints.len < mcp_types::MAX_SAMPLING_HINTS {
+    each_json_member(r) { k =>
+        if k == "name" && hints.len < mcp_types::MAX_SAMPLING_HINTS {
             let sr, ok = read_str_ref(r, scratch);
             if ok { hints.push(sr); }
         } else {
@@ -1875,20 +1866,21 @@ fn apply_model_prefs_member(
     k:       const u8[:],
     sp:      SamplingSpans&,
 ) {
+    let req .= sp.req;
     if k == "hints" { parse_model_hints_arr(r, scratch, sp.hints); return; }
     if k == "costPriority" {
         let v, ok = read_num_ok(r);
-        if ok { sp.req.has_cost_priority = true; sp.req.cost_priority = v; }
+        if ok { req.has_cost_priority = true; req.cost_priority = v; }
         return;
     }
     if k == "speedPriority" {
         let v, ok = read_num_ok(r);
-        if ok { sp.req.has_speed_priority = true; sp.req.speed_priority = v; }
+        if ok { req.has_speed_priority = true; req.speed_priority = v; }
         return;
     }
     if k == "intelligencePriority" {
         let v, ok = read_num_ok(r);
-        if ok { sp.req.has_intelligence_priority = true; sp.req.intelligence_priority = v; }
+        if ok { req.has_intelligence_priority = true; req.intelligence_priority = v; }
         return;
     }
     r.skip();
@@ -1896,24 +1888,24 @@ fn apply_model_prefs_member(
 
 fn parse_model_prefs(r: json::Reader&, scratch: u8[>..]&, sp: SamplingSpans&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        apply_model_prefs_member(r, scratch, decode_key(raw_k, kbuf), sp);
+    each_json_member(r) { k =>
+        apply_model_prefs_member(r, scratch, k, sp);
     };
 }
 
 fn parse_tool_choice(r: json::Reader&, sp: SamplingSpans&) {
     guard r.peek() == '{' else { r.skip(); return; }
-    sp.req.has_tool_choice = true;
-    r.each_member() { raw_k =>
-        var kbuf: u8[..64] = [];
-        if decode_key(raw_k, kbuf) == "mode" {
+    let req .= sp.req;
+    let tc .= req.tool_choice;
+    req.has_tool_choice = true;
+    each_json_member(r) { k =>
+        if k == "mode" {
             var mbuf: u8[..32] = [];
             if read_bounded_into(r, mbuf) {
-                sp.req.tool_choice.has_mode = true;
-                if mbuf[..] == "required" { sp.req.tool_choice.mode = mcp_types::ToolChoiceMode.Required; }
-                else if mbuf[..] == "none" { sp.req.tool_choice.mode = mcp_types::ToolChoiceMode.None; }
-                else { sp.req.tool_choice.mode = mcp_types::ToolChoiceMode.Auto; }
+                tc.has_mode = true;
+                if mbuf[..] == "required" { tc.mode = mcp_types::ToolChoiceMode.Required; }
+                else if mbuf[..] == "none" { tc.mode = mcp_types::ToolChoiceMode.None; }
+                else { tc.mode = mcp_types::ToolChoiceMode.Auto; }
             }
         } else {
             r.skip();
@@ -1997,12 +1989,12 @@ fn handle_sampling_req<F: fn(ClientEvent)>(
     var r = json::reader(params);
     var scratch: u8[>..] = [];
     var sp = SamplingSpans { .. };
-    sp.req.id = id;
+    let req .= sp.req;
+    req.id = id;
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            apply_sampling_member(r, scratch, decode_key(raw_k, kbuf), sp);
+        each_json_member(r) { k =>
+            apply_sampling_member(r, scratch, k, sp);
         };
     }
 
@@ -2012,21 +2004,21 @@ fn handle_sampling_req<F: fn(ClientEvent)>(
     }
 
     let sc = scratch[..];
-    sp.req.system_prompt = resolve_ref(sp.sys_prompt, params, sc);
+    req.system_prompt = resolve_ref(sp.sys_prompt, params, sc);
     for &ms in sp.msgs {
-        sp.req.messages.push(mcp_types::SamplingMessage {
+        req.messages.push(mcp_types::SamplingMessage {
             role:    ms.role,
             content: resolve_content_block(copy(ms.content), params, sc),
         });
     }
     for &h in sp.hints {
-        sp.req.model_hints.push(mcp_types::ModelHint { name: resolve_ref(copy(h), params, sc) });
+        req.model_hints.push(mcp_types::ModelHint { name: resolve_ref(copy(h), params, sc) });
     }
     for &st in sp.stops {
-        sp.req.stop_sequences.push(resolve_ref(copy(st), params, sc));
+        req.stop_sequences.push(resolve_ref(copy(st), params, sc));
     }
     for &tl in sp.tools {
-        sp.req.tools.push(SamplingToolView {
+        req.tools.push(SamplingToolView {
             name:              tl.name,
             description:       resolve_ref(tl.desc, params, sc),
             input_schema_json: tl.input_schema_json,
@@ -2071,9 +2063,8 @@ fn handle_elicitation_req<F: fn(ClientEvent)>(
     var url_sr = StrRef { .. };
 
     if r.peek() == '{' {
-        r.each_member() { raw_k =>
-            var kbuf: u8[..64] = [];
-            apply_elicitation_member(r, scratch, decode_key(raw_k, kbuf), req, msg_sr, url_sr);
+        each_json_member(r) { k =>
+            apply_elicitation_member(r, scratch, k, req, msg_sr, url_sr);
         };
     }
 
