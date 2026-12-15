@@ -13,6 +13,7 @@ cc = gcc
 sloc_baseline = .lit/sloc-baseline
 sloc_map = .lit/sloc-map
 sloc_exclude = tests/, tools/, benches/, scratch/, examples/, vendor/
+sloc_bce_entries = mcp.goose, mcp_http.goose, tests/wire_test.goose, tests/schema_test.goose, tests/uri_template_test.goose, tests/server_lifecycle_test.goose, tests/tasks_test.goose, tests/stdio_memory_test.goose, tests/client_server_roundtrip_test.goose, tests/http_unit_test.goose, tests/http_streamable_test.goose
 sloc_max_packing = 1.35
 sloc_max_delta = 0
 sloc_cycle_noise = 5.0

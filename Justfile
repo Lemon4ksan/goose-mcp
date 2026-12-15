@@ -22,9 +22,33 @@ lit pattern="tests":
 crap target="." threshold="25.0":
     goose-lit crap "{{ target }}" --threshold {{ threshold }}
 
+# Enforce unified quality gate on a file (format, check, G-CRAP, optional LIT test)
+gate target max_gcrap="25":
+    goose-lit verify "{{ target }}" --max-gcrap {{ max_gcrap }}
+
+# Run Goose-Evolve analysis, verification gate, and Pareto evolution loop
+evolve *args:
+    python scripts/goose_evolve.py {{ args }}
+
+# Verify G-CRAP regression ratchet against baseline
+ratchet:
+    goose-lit crap . --baseline .lit/baseline --delta 5.0
+
 # Run static cycles-vs-SLOC scan with Goose compiler smells breakdown
 sloc target=".":
-    goose-lit sloc "{{ target }}" --smells
+    goose-lit sloc "{{ target }}" --smells --bce
+
+# Enforce local SLOC, anti-packing, and compiler-smell ratchet against .lit/sloc-baseline
+sloc-ratchet:
+    goose-lit sloc . --baseline .lit/sloc-baseline --bce --check-packing --check-smells --sloc-delta 0
+
+# Save static SLOC baseline
+sloc-save:
+    goose-lit sloc . --bce --check-packing --save-baseline .lit/sloc-baseline
+
+# Enforce hard 0-BCE (bounds-check elimination) gate on non-test shipping code
+bce-check *args="--all":
+    python scripts/check_zero_bce.py {{ args }}
 
 # Format all Goose source files
 fmt:
@@ -44,7 +68,7 @@ license-fix:
 
 # Lint Python tooling with Ruff
 lint:
-    ruff check tools/
+    ruff check tools/ scripts/
 
 # Lint Markdown documentation with goosemarklint
 md-lint *paths=".":
