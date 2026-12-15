@@ -1,0 +1,18 @@
+# goose-lit configuration for goose-mcp
+ceiling = 25.0
+bce = true
+include_tests = false
+format = table
+prefix = CHECK
+src_dir = .
+tests_dir = tests
+jobs = auto
+timeout = 300
+exclude = vendor/, tools/, scratch/, examples/, .gemini/
+cc = gcc
+sloc_baseline = .lit/sloc-baseline
+sloc_map = .lit/sloc-map
+sloc_exclude = tests/, tools/, benches/, scratch/, examples/, vendor/
+sloc_max_packing = 1.35
+sloc_max_delta = 0
+sloc_cycle_noise = 5.0

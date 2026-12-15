@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  lint:
+    name: Format, license, and Python lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Goose compiler
+        uses: ./.github/actions/setup-goose
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Goose formatting
+        run: |
+          if find . -name '*.goose' -not -path './vendor/*' | grep -q .; then
+            goose format --check .
+          else
+            echo "No .goose files yet; skipping goose format check."
+          fi
+
+      - name: Check SPDX license headers
+        run: python3 tools/licensing.py --check
+
+      - name: Install and run ruff
+        run: |
+          python3 -m pip install --no-cache-dir ruff
+          ruff check tools/
+
+  check:
+    name: Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, macos-15, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Goose compiler
+        uses: ./.github/actions/setup-goose
+
+      - name: Typecheck Goose sources
+        shell: bash
+        run: |
+          shopt -s nullglob globstar
+          files=(**/*.goose)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No .goose files yet; skipping goose check."
+            exit 0
+          fi
+          for f in *.goose; do
+            goose check "$f"
+          done

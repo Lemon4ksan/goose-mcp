@@ -1,0 +1,31 @@
+name: "Feature Request"
+description: "Suggest a new MCP capability, transport, or API improvement for goose-mcp"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting an improvement for goose-mcp.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Describe the motivation, relevant MCP specification sections, or use case.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed design, including Goose API signatures and buffer ownership.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Describe any alternative designs or existing workarounds considered.
+    validations:
+      required: false

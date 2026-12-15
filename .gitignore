@@ -1,0 +1,39 @@
+# Binaries for programs and plugins
+bin/
+build/
+*.tmp
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+*.sock
+
+# Byte-compiled Python
+__pycache__/
+*.py[codz]
+*$py.class
+.ruff_cache/
+
+# Agentic stuff
+vendor/
+.worktrees/
+
+# Benchmarks and e2e
+reports/
+
+# goose-lit
+.lit/cache/
+
+# clutch
+.clutch-last-build.json
+.clutch-layout.json
+clutch_shards/
+
+# local agent caches
+.agents/rfc/
+.agents/rfc_specs/
+.agents/audit_reports/
+.agents/goose_audit/
+.agents/scratch/
