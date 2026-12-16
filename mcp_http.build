@@ -3,4 +3,4 @@
 
 // Build sidecar for the optional mcp_http package.
 // Excludes tests, examples, tooling, and scratch files from package compilation.
-exclude = ["tests", "examples", "tools", "scratch", "vendor"];
+exclude = ["tests", "examples", "bench", "scripts", "tools", "scratch", "vendor"];

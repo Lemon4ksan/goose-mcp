@@ -1,9 +1,9 @@
 # goose-sloc baseline v1 bce_measured=1
-TOTAL 35 14632 10359 115071 506 2 0
+TOTAL 35 14633 10360 115078 506 2 0
 DIR . 2 814 531 5856 19 0
 DIR bench 1 210 170 1530 6 0
 DIR client 2 2718 2021 22550 55 0
-DIR http 5 2575 1719 19244 74 0
+DIR http 5 2576 1720 19251 74 0
 DIR schema 3 1179 939 10007 104 0
 DIR server 9 4779 3467 38518 114 0
 DIR transport 2 587 430 4243 18 0
@@ -16,7 +16,7 @@ FILE client/client.goose 797 556 6344 38 70 0 0
 FILE client/dispatch.goose 1921 1465 16206 17 76 0 0
 FILE http/legacy_sse.goose 150 107 1235 8 71 0 0
 FILE http/security.goose 467 329 3502 21 70 0 0
-FILE http/session.goose 411 320 3147 17 78 0 0
+FILE http/session.goose 412 321 3154 17 78 0 0
 FILE http/sse.goose 383 266 2686 16 69 0 0
 FILE http/streamable.goose 1164 697 8674 12 60 0 0
 FILE schema/builder.goose 334 239 2963 49 72 0 0

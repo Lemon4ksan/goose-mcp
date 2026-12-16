@@ -3,4 +3,4 @@
 
 // Build sidecar for the stdlib-only core MCP package (`mcp.goose`).
 // Excludes optional HTTP transport (`http/`, `mcp_http.*`), tests, examples, and tooling.
-exclude = ["http", "mcp_http.goose", "mcp_http.build", "tests", "examples", "scratch", "vendor", "tools"];
+exclude = ["http", "mcp_http.goose", "mcp_http.build", "tests", "examples", "bench", "scripts", "scratch", "vendor", "tools"];

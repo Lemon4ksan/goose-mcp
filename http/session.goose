@@ -7,6 +7,7 @@ namespace mcp_http;
 import std;
 import os;
 import types.protocol;
+import .security;
 
 const MAX_HTTP_SESSIONS:            i64 = 64;
 const MAX_SSE_REPLAY_EVENTS:        i64 = 64;
@@ -133,7 +134,7 @@ fn reset_session_slot(sess: HttpSession&) {
 fn find_session(store: const SessionStore&, session_id: const u8[:]) -> i64, bool {
     guard is_valid_session_id(session_id) else { return -1, false; }
     for &sess, i in store.sessions {
-        if sess.active && sess.session_id[..] == session_id {
+        if sess.active && ct_eq_bytes(session_id, sess.session_id[..]) {
             return i, true;
         }
     }

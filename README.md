@@ -159,7 +159,8 @@ just check
 just test
 just fmt-check
 just license-check
-laptop-run -- goose-lit tests
+just bce-check
+just interop
 ```
 
 ## Documentation
