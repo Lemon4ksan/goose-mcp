@@ -60,14 +60,15 @@ optional HTTP transport package (`mcp_http.goose`) layered on `wing_h1` from
 
 ### 1. Stdio server (`mcp.goose`)
 
-The core package requires only the Goose standard library. See
+The core package requires only the Goose standard library. External packages
+import `"github.com/Lemon4ksan/goose-mcp@v0.1.0"`; see
 [echo_stdio.goose](examples/echo_stdio.goose) and
 [tf2_demo_stub.goose](examples/tf2_demo_stub.goose) for complete runnable
-examples.
+examples (which use `"."` inside this repository).
 
 ```goose
 import std;
-import mcp from ".";
+import mcp from "github.com/Lemon4ksan/goose-mcp@v0.1.0";
 
 namespace schema = mcp_schema;
 namespace server = mcp_server;
@@ -116,7 +117,7 @@ configuration.
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
-import mcp_http from ".";
+import mcp_http from "github.com/Lemon4ksan/goose-mcp@v0.1.0";
 
 namespace h1 = wing_h1;
 namespace http = mcp_http;
