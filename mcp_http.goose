@@ -10,8 +10,8 @@ import std;
 import os;
 import json;
 import base64;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import mcp;
 
 import http.sse;

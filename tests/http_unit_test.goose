@@ -8,8 +8,8 @@
 import std;
 import json;
 import os;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import mcp_http from "..";
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 

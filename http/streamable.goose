@@ -5,7 +5,7 @@
 namespace mcp_http;
 
 import std;
-import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import wire.error;
 import wire.jsonrpc;
 import wire.codec;

@@ -108,15 +108,15 @@ fn main() {
 
 ### 2. Streamable HTTP server (`mcp_http.goose`)
 
-Callers importing `mcp_http` declare `SorinS/goose-crypto@v0.9.8` and
-`github.com/Lemon4ksan/goose-wing@v0.3.0` in their root file. See
+Callers importing `mcp_http` declare `SorinS/goose-crypto@v0.9.9` and
+`github.com/Lemon4ksan/goose-wing@v0.4.0` in their root file. See
 [http_server.goose](examples/http_server.goose) for Bearer auth and RFC 9728
 configuration.
 
 ```goose
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import mcp_http from "github.com/Lemon4ksan/goose-mcp@v0.1.0";
 
 namespace h1 = wing_h1;

@@ -4,8 +4,8 @@
 // Example MCP Streamable HTTP + Legacy SSE server built on mcp_http and wing_h1.
 import std;
 import os;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing_h1 from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import mcp_http from "..";
 
 namespace h1 = wing_h1;
