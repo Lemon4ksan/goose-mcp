@@ -3,7 +3,8 @@
 
 // Public API coverage suite for the 27 previously uncalled functions and 0-BCE verification.
 //
-// RUN: goose run %s
+// RUN: goose build -o %t.exe %s
+// RUN: %t.exe
 // CHECK: ALL_API_COVERAGE_PASSED
 import std;
 import json;

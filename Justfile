@@ -74,6 +74,14 @@ lint:
 lint-invariants *args="":
     python scripts/lint_invariants.py {{ args }}
 
+# Regenerate docs/internals.md from source logbook annotations
+logbook:
+    python tools/logbook.py
+
+# Validate logbook annotations and verify docs/internals.md matches source
+logbook-check:
+    python tools/logbook.py --check
+
 # Run goose-mcp microbenchmark suite
 bench:
     goose run -O2 bench/mcp_bench.goose

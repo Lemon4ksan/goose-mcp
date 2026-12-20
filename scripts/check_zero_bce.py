@@ -30,6 +30,7 @@ SHIPPING_PREFIXES = (
     "client/",
     "transport/",
     "http/",
+    "core_v2/",
 )
 
 NON_SHIPPING_PREFIXES = (
@@ -78,6 +79,9 @@ PACKAGE_TARGETS: dict[str, list[str]] = {
         "examples/http_server.goose",
         "tests/api_coverage_test.goose",
     ],
+    "core_v2": [
+        "tests/mcp_v2_sim_test.goose",
+    ],
 }
 
 ROOT_TARGETS: dict[str, list[str]] = {
@@ -91,6 +95,7 @@ ROOT_TARGETS: dict[str, list[str]] = {
         "examples/echo_stdio.goose",
         "examples/tf2_demo_stub.goose",
         "tests/api_coverage_test.goose",
+        "tests/mcp_v2_sim_test.goose",
     ],
     "mcp_http.goose": [
         "tests/http_unit_test.goose",

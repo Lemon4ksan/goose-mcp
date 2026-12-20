@@ -1,38 +1,44 @@
 # goose-sloc baseline v1 bce_measured=1
-TOTAL 35 14633 10360 115078 506 2 0
-DIR . 2 814 531 5856 19 0
+TOTAL 40 16204 11399 127482 592 569 10
+DIR . 2 819 536 5881 19 0
 DIR bench 1 210 170 1530 6 0
-DIR client 2 2718 2021 22550 55 0
-DIR http 5 2576 1720 19251 74 0
+DIR client 2 2718 2021 22550 61 0
+DIR core_v2 5 1566 1034 12379 62 10
+DIR http 5 2576 1720 19251 86 0
 DIR schema 3 1179 939 10007 104 0
-DIR server 9 4779 3467 38518 114 0
+DIR server 9 4779 3467 38518 120 0
 DIR transport 2 587 430 4243 18 0
 DIR types 7 796 293 4838 61 0
 DIR wire 4 974 789 8285 55 0
-FILE mcp.goose 32 32 150 4 100 0 0
-FILE mcp_http.goose 782 499 5706 15 64 2 0
+FILE mcp.goose 37 37 175 4 100 0 0
+FILE mcp_http.goose 782 499 5706 15 64 0 0
 FILE bench/mcp_bench.goose 210 170 1530 6 81 0 0
-FILE client/client.goose 797 556 6344 38 70 0 0
-FILE client/dispatch.goose 1921 1465 16206 17 76 0 0
+FILE client/client.goose 797 556 6344 38 70 16 0
+FILE client/dispatch.goose 1921 1465 16206 23 76 212 0
+FILE core_v2/adapter_sse.goose 274 214 1923 10 78 3 4
+FILE core_v2/adapter_wire.goose 159 105 1202 6 66 0 1
+FILE core_v2/ir.goose 223 100 1376 33 45 0 1
+FILE core_v2/sim.goose 335 258 3512 4 77 0 4
+FILE core_v2/step.goose 575 357 4366 9 62 0 0
 FILE http/legacy_sse.goose 150 107 1235 8 71 0 0
 FILE http/security.goose 467 329 3502 21 70 0 0
 FILE http/session.goose 412 321 3154 17 78 0 0
 FILE http/sse.goose 383 266 2686 16 69 0 0
-FILE http/streamable.goose 1164 697 8674 12 60 0 0
-FILE schema/builder.goose 334 239 2963 49 72 0 0
-FILE schema/emit.goose 195 187 1650 14 96 0 0
-FILE schema/validate.goose 650 513 5394 41 79 0 0
-FILE server/args.goose 191 202 1925 15 106 0 0
-FILE server/dispatch.goose 1847 1397 15165 16 76 0 0
-FILE server/pagination.goose 87 68 583 11 78 0 0
-FILE server/registry.goose 429 212 3141 5 49 0 0
-FILE server/result.goose 590 393 4836 10 67 0 0
-FILE server/server.goose 684 483 5320 15 71 0 0
+FILE http/streamable.goose 1164 697 8674 24 60 0 0
+FILE schema/builder.goose 334 239 2963 49 72 39 0
+FILE schema/emit.goose 195 187 1650 14 96 8 0
+FILE schema/validate.goose 650 513 5394 41 79 9 0
+FILE server/args.goose 191 202 1925 15 106 2 0
+FILE server/dispatch.goose 1847 1397 15165 22 76 142 0
+FILE server/pagination.goose 87 68 583 11 78 7 0
+FILE server/registry.goose 429 212 3141 5 49 9 0
+FILE server/result.goose 590 393 4836 10 67 5 0
+FILE server/server.goose 684 483 5320 15 71 25 0
 FILE server/stage.goose 58 22 352 7 38 0 0
-FILE server/tasks.goose 457 352 3652 19 77 0 0
-FILE server/uri_template.goose 436 338 3544 16 78 0 0
-FILE transport/memory.goose 282 204 2157 8 72 0 0
-FILE transport/stdio.goose 305 226 2086 10 74 0 0
+FILE server/tasks.goose 457 352 3652 19 77 28 0
+FILE server/uri_template.goose 436 338 3544 16 78 28 0
+FILE transport/memory.goose 282 204 2157 8 72 6 0
+FILE transport/stdio.goose 305 226 2086 10 74 2 0
 FILE types/client_reqs.goose 133 52 870 9 39 0 0
 FILE types/content.goose 121 31 750 5 26 0 0
 FILE types/prompts.goose 85 36 562 7 42 0 0
@@ -40,7 +46,7 @@ FILE types/protocol.goose 226 97 1245 19 43 0 0
 FILE types/resources.goose 85 26 580 7 31 0 0
 FILE types/tasks.goose 50 21 285 7 42 0 0
 FILE types/tools.goose 96 30 546 7 31 0 0
-FILE wire/codec.goose 658 549 5769 17 83 0 0
+FILE wire/codec.goose 658 549 5769 17 83 25 0
 FILE wire/error.goose 52 24 290 7 46 0 0
 FILE wire/json_util.goose 152 165 1480 14 109 0 0
-FILE wire/jsonrpc.goose 112 51 746 17 46 0 0
+FILE wire/jsonrpc.goose 112 51 746 17 46 3 0

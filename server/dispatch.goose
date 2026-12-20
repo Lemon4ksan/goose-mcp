@@ -1738,6 +1738,8 @@ fn dispatch_request_msg<Stage, Pump, F>(
         stage.on_egress(st_ctx);
         return true;
     }
+    // Invariant(lifecycle-gate): stateful servers reject non-ping/initialize requests until Ready.
+    // Cost: removing this dispatches tool and resource handlers before handshake completion.
     if !srv.config.stateless && srv.lifecycle != mcp_types::ServerLifecycleState.Ready {
         mcp_wire::encode_error(out, id, mcp_wire::RpcErrorCode.InvalidRequest, "Server not ready");
         stage.on_egress(st_ctx);
@@ -1910,8 +1912,12 @@ fn dispatch_frame<Stage, Pump, F>(
     outbox:    Outbox&,
 ) -> bool {
     guard srv.lifecycle != mcp_types::ServerLifecycleState.Closed else { return false; }
+    // Defense(arena-cap): clears shared args_decode_scratch when length exceeds 65536 bytes.
+    // Cost: removing this lets long-lived servers retain oversized scratch buffers across frames.
     if args_decode_scratch.len > 65536 { args_decode_scratch.clear(); }
 
+    // Invariant(batch-version): gates JSON-RPC batch decoding by negotiated MCP protocol version.
+    // Cost: removing this accepts batch arrays on revisions that disallow them.
     let allow_batch = if srv.version_negotiated {
         mcp_types::supports_jsonrpc_batch(srv.negotiated_version)
     } else {

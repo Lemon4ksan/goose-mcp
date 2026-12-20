@@ -251,6 +251,8 @@ fn resolve_ref(sr: StrRef, src: const u8[:], scratch: const u8[:]) -> const u8[:
     let s = sr.start;
     let e = sr.end;
     if e <= s { return ""; }
+    // Defense(span-bounds): validates StrRef offsets against the backing scratch or source slice.
+    // Cost: removing this permits out-of-bounds slicing when buffers shrink or indices drift.
     if sr.is_scratch {
         guard s >= 0 && e <= scratch.len else { return ""; }
         return scratch[s..e];
@@ -2076,6 +2078,8 @@ fn dispatch_decoded_item<F: fn(ClientEvent)>(
         Ok ok_item => {
             match ok_item.msg {
                 Response resp => {
+                    // Defense(correlation): consumes pending call slot on match and flags unknown IDs.
+                    // Cost: removing this allows duplicate or late responses to invoke stale handlers twice.
                     let pc, found = take_pending(c, resp.id);
                     if !found {
                         let ev: ClientEvent = ClientEvent.UnmatchedResponse { id: resp.id, result_json: resp.result };
@@ -2105,6 +2109,8 @@ fn feed_frame<F: fn(ClientEvent)>(
     raw_bytes: const u8[:],
     outbox:    Outbox&,
 ) -> bool {
+    // Invariant(client-closed): Closed clients refuse incoming frames before decode or dispatch.
+    // Cost: removing this invokes ClientEvent callbacks after transport teardown.
     guard c.state != mcp_types::ClientLifecycleState.Closed else { return false; }
 
     let cfg = mcp_wire::WireConfig {

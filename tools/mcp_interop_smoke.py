@@ -743,11 +743,14 @@ def run_http_smoke(exe_path: Path, timeout: float) -> None:
     print("[http] PASSED all 4 Streamable HTTP + Legacy SSE interop checks.")
 
 
-def run_inspector_check(stdio_exe: Path, timeout: float) -> None:
+def run_inspector_check(stdio_exe: Path, timeout: float, allow_missing: bool) -> None:
     npx_bin = shutil.which("npx")
     if not npx_bin:
-        print("[inspector] SKIPPED: `npx` not found on PATH.")
-        return
+        msg = "[inspector] MISSING: `npx` not found on PATH."
+        if allow_missing:
+            print(f"{msg} Allowed via --allow-missing-inspector.")
+            return
+        raise RuntimeError(f"{msg} Pass --allow-missing-inspector to skip explicitly.")
     probe = subprocess.run(
         [npx_bin, "--no-install", "@modelcontextprotocol/inspector", "--help"],
         capture_output=True,
@@ -758,8 +761,11 @@ def run_inspector_check(stdio_exe: Path, timeout: float) -> None:
         timeout=timeout,
     )
     if probe.returncode != 0:
-        print("[inspector] SKIPPED: `@modelcontextprotocol/inspector` not installed locally.")
-        return
+        msg = "[inspector] MISSING: `@modelcontextprotocol/inspector` not installed locally."
+        if allow_missing:
+            print(f"{msg} Allowed via --allow-missing-inspector.")
+            return
+        raise RuntimeError(f"{msg} Pass --allow-missing-inspector to skip explicitly.")
 
     res = subprocess.run(
         [
@@ -797,7 +803,12 @@ def main() -> int:
     parser.add_argument(
         "--inspector",
         action="store_true",
-        help="Also run @modelcontextprotocol/inspector --cli if installed",
+        help="Also run @modelcontextprotocol/inspector --cli (fails if absent unless --allow-missing-inspector)",
+    )
+    parser.add_argument(
+        "--allow-missing-inspector",
+        action="store_true",
+        help="Allow --inspector to return 0 when npx or @modelcontextprotocol/inspector is absent",
     )
     parser.add_argument("--goose", type=str, default="", help="Path to goose compiler binary")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-step timeout in seconds")
@@ -818,7 +829,7 @@ def main() -> int:
             )
             run_stdio_smoke(stdio_exe, args.timeout)
             if args.inspector:
-                run_inspector_check(stdio_exe, args.timeout)
+                run_inspector_check(stdio_exe, args.timeout, args.allow_missing_inspector)
 
         if run_http:
             http_exe = compile_example(
