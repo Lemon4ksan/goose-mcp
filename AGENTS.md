@@ -93,10 +93,8 @@ Operational cheat-sheet for agents working in `goose-mcp`.
   import `schema.builder` for `mcp_schema::Schema`.
 - `scripts/lint_invariants.py` repo-wide scan fails with 145 pre-existing
   violations in legacy files (do not silently churn unrelated modules).
-- `core_v2/` has 10 `goose-lit sloc` compiler-smell hits (`adapter_sse.goose`:
-  4 `u64_loop`, `adapter_wire.goose`: 1 `u64_loop`, `ir.goose`: 1 `u64_loop`,
-  `sim.goose`: 3 `u64_loop` + 1 `while_len`), while `check_zero_bce.py` reports
-  0 kept bounds checks.
+- `core_v2/` has 0 `goose-lit sloc` compiler smells and 0 kept bounds checks
+  (`check_zero_bce.py`). `parse_u64_dec` lives in `core_v2/ir.goose`.
 
 ## Rules
 

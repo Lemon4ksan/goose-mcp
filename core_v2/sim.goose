@@ -20,19 +20,19 @@ fn sim_next_u64(rng: SimRng&) -> u64 {
 }
 
 struct SimReport {
-    steps:                u64 = 0,
+    steps:                i64 = 0,
     trace_hash:           u64 = 0xcbf29ce484222325,
-    handlers_dispatched:  u64 = 0,
-    rejected_count:       u64 = 0,
-    tasks_created:        u64 = 0,
-    tasks_evicted:        u64 = 0,
-    replays_ok:           u64 = 0,
-    replay_gaps:          u64 = 0,
-    sse_events:           u64 = 0,
-    sse_heartbeats:       u64 = 0,
-    sse_overflows:        u64 = 0,
-    cancelled_suppressed: u64 = 0,
-    invariant_failures:   u64 = 0,
+    handlers_dispatched:  i64 = 0,
+    rejected_count:       i64 = 0,
+    tasks_created:        i64 = 0,
+    tasks_evicted:        i64 = 0,
+    replays_ok:           i64 = 0,
+    replay_gaps:          i64 = 0,
+    sse_events:           i64 = 0,
+    sse_heartbeats:       i64 = 0,
+    sse_overflows:        i64 = 0,
+    cancelled_suppressed: i64 = 0,
+    invariant_failures:   i64 = 0,
 }
 
 fn sim_mix_u64(h: u64&, v: u64) {
@@ -156,6 +156,17 @@ fn sim_has_jsonrpc(out_fx: const McpEffect[:], n: i64, rpc_id: i64) -> bool {
     return false;
 }
 
+fn sim_find_created_task_id(fx: const McpEffect[:], n: i64) -> u64 {
+    for i in n {
+        guard i >= 0 && i < fx.len else { return 0; }
+        match fx[i] {
+            TaskCreated tc => { return tc.task_id; },
+            _ => {},
+        }
+    }
+    return 0;
+}
+
 fn sim_scenario_batch_cancel(rng: SimRng&, rep: SimReport&) {
     var st = McpKernelState { .. };
     var fx: McpEffect[16] = [McpEffect.SendHttpStatus { code: 0, close_conn: false }; 16];
@@ -192,11 +203,7 @@ fn sim_scenario_batch_cancel(rng: SimRng&, rep: SimReport&) {
         rep.cancelled_suppressed += 1;
         return;
     }
-    var tid: u64 = 0;
-    for i in n_call {
-        guard i >= 0 && i < fx.len else { break; }
-        match fx[i] { TaskCreated tc => { tid = tc.task_id; }, _ => {} }
-    }
+    let tid = sim_find_created_task_id(fx[..], n_call);
     let _ = sim_step(st, McpInput.Cancel { rpc_id: cid, now_ms: 135 }, payload, fx[..], rep);
     let n_tp = sim_step(
         st,
@@ -281,21 +288,21 @@ fn sim_scenario_sse_splits(rng: SimRng&, rep: SimReport&) {
     var cur = SseCursor { max_frame_bytes: 64, .. };
     var out_buf: u8[64] = [0; 64];
     let step_sz = ((sim_next_u64(rng) % 5) + 1) as i64;
-    var pos: i64 = 0;
-    while pos < stream.len {
+    let n_chunks = (stream.len + step_sz - 1) / step_sz;
+    for chunk_idx in n_chunks {
+        let pos = chunk_idx * step_sz;
         let end = min(pos + step_sz, stream.len);
         guard pos >= 0 && end >= pos && end <= stream.len else { break; }
         let ok = sse_feed_chunk(cur, stream[pos..end], out_buf[..], rep.sse_events, rep.sse_heartbeats);
         if !ok { rep.invariant_failures += 1; }
-        pos = end;
     }
     if sse_has_flag(cur, SSE_FLAG_BAD_UTF8) { rep.invariant_failures += 1; }
 
     var small_cur = SseCursor { max_frame_bytes: 4, .. };
     var small_buf: u8[4] = [0; 4];
     let over: const u8[:] = "data: oversized\n\n";
-    var evs: u64 = 0;
-    var hbs: u64 = 0;
+    var evs: i64 = 0;
+    var hbs: i64 = 0;
     if sse_feed_chunk(small_cur, over, small_buf[..], evs, hbs) {
         rep.invariant_failures += 1;
     } else {

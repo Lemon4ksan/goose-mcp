@@ -13,21 +13,6 @@ import wire.jsonrpc;
 import wire.codec;
 import .ir;
 
-fn parse_last_event_id_u64(raw: const u8[:]) -> u64, bool {
-    guard raw.len > 0 else { return 0, false; }
-    var val: u64 = 0;
-    let max_div10: u64 = 1844674407370955161;
-    for b in raw {
-        guard b >= '0' && b <= '9' else { return 0, false; }
-        let digit = (b - '0') as u64;
-        if val > max_div10 || (val == max_div10 && digit > 5) {
-            return 0, false;
-        }
-        val = val * 10 + digit;
-    }
-    return val, true;
-}
-
 fn read_params_span(raw: const u8[:], obj_start: i64, slice: const u8[:], r: json::Reader&) -> MsgSpan {
     mcp_wire::json_skip_ws(r);
     let p0 = r.pos;

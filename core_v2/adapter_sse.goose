@@ -68,26 +68,13 @@ fn sse_reset_event(cur: SseCursor&) {
 
 fn sse_parse_u32_retry(raw: const u8[:]) -> u32, bool {
     guard raw.len > 0 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for b in raw {
         guard b >= '0' && b <= '9' else { return 0, false; }
         v = v * 10 + (b - '0');
         if v > 0xFFFFFFFF { return 0xFFFFFFFF, true; }
     }
     return v as u32, true;
-}
-
-fn sse_parse_u64_id(raw: const u8[:]) -> u64, bool {
-    guard raw.len > 0 else { return 0, false; }
-    var v: u64 = 0;
-    let max_div10: u64 = 1844674407370955161;
-    for b in raw {
-        guard b >= '0' && b <= '9' else { return 0, false; }
-        let d = (b - '0') as u64;
-        if v > max_div10 || (v == max_div10 && d > 5) { return 0, false; }
-        v = v * 10 + d;
-    }
-    return v, true;
 }
 
 fn sse_track_utf8(cur: SseCursor&, b: u8) {
@@ -125,7 +112,7 @@ fn sse_write_data_byte(cur: SseCursor&, b: u8, out_data: u8[:]) -> bool {
 
 fn sse_commit_field(cur: SseCursor&) {
     if cur.mode == SseMode.ValId {
-        let id, ok = sse_parse_u64_id(cur.id_buf[..]);
+        let id, ok = parse_u64_dec(cur.id_buf[..]);
         if ok {
             cur.last_event_id = id;
             sse_set_flag(cur, SSE_FLAG_HAS_ID, true);
@@ -150,8 +137,8 @@ fn sse_trim_trailing_lf(cur: SseCursor&, out_data: const u8[:]) {
 fn sse_finish_line(
     cur:            SseCursor&,
     out_data:       u8[:],
-    out_events:     u64&,
-    out_heartbeats: u64&,
+    out_events:     i64&,
+    out_heartbeats: i64&,
 ) {
     if cur.mode == SseMode.LineStart {
         if sse_has_flag(cur, SSE_FLAG_HAS_DATA) && !sse_has_flag(cur, SSE_FLAG_OVERFLOW) {
@@ -206,8 +193,8 @@ fn sse_step_byte(
     cur:            SseCursor&,
     b:              u8,
     out_data:       u8[:],
-    out_events:     u64&,
-    out_heartbeats: u64&,
+    out_events:     i64&,
+    out_heartbeats: i64&,
 ) {
     // Quirk(SSE-CRLF): CR at chunk tail sets prev_cr so a leading LF in the next chunk merges into one EOL.
     // Cost: removing this splits CRLF pairs across chunks into spurious blank lines and premature dispatches.
@@ -273,8 +260,8 @@ fn sse_feed_chunk(
     cur:            SseCursor&,
     chunk:          const u8[:],
     out_data:       u8[:],
-    out_events:     u64&,
-    out_heartbeats: u64&,
+    out_events:     i64&,
+    out_heartbeats: i64&,
 ) -> bool {
     for b in chunk {
         if cur.bom_state < 3 && sse_skip_bom(cur, b) { continue; }
@@ -291,8 +278,8 @@ fn sse_feed_to_kernel(
     out_fx:   McpEffect[:],
     now_ms:   i64,
 ) -> i64, bool {
-    var evs: u64 = 0;
-    var hbs: u64 = 0;
+    var evs: i64 = 0;
+    var hbs: i64 = 0;
     let ok = sse_feed_chunk(cur, chunk, data_buf, evs, hbs);
     if !ok {
         return 0, false;

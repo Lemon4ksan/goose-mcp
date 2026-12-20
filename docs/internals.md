@@ -164,7 +164,7 @@ Cost: removing this accepts batch arrays on revisions that disallow them.
 
 ### `core_v2/adapter_sse.goose`
 
-[`core_v2/adapter_sse.goose:212`](../core_v2/adapter_sse.goose#L212) (`SSE-CRLF`)
+[`core_v2/adapter_sse.goose:199`](../core_v2/adapter_sse.goose#L199) (`SSE-CRLF`)
 
 CR at chunk tail sets prev_cr so a leading LF in the next chunk merges into one
 EOL.

@@ -1,9 +1,9 @@
 # goose-sloc baseline v1 bce_measured=1
-TOTAL 40 16204 11399 127482 592 569 10
+TOTAL 40 16202 11391 127482 593 566 0
 DIR . 2 819 536 5881 19 0
 DIR bench 1 210 170 1530 6 0
 DIR client 2 2718 2021 22550 61 0
-DIR core_v2 5 1566 1034 12379 62 10
+DIR core_v2 5 1564 1026 12379 63 0
 DIR http 5 2576 1720 19251 86 0
 DIR schema 3 1179 939 10007 104 0
 DIR server 9 4779 3467 38518 120 0
@@ -15,10 +15,10 @@ FILE mcp_http.goose 782 499 5706 15 64 0 0
 FILE bench/mcp_bench.goose 210 170 1530 6 81 0 0
 FILE client/client.goose 797 556 6344 38 70 16 0
 FILE client/dispatch.goose 1921 1465 16206 23 76 212 0
-FILE core_v2/adapter_sse.goose 274 214 1923 10 78 3 4
-FILE core_v2/adapter_wire.goose 159 105 1202 6 66 0 1
-FILE core_v2/ir.goose 223 100 1376 33 45 0 1
-FILE core_v2/sim.goose 335 258 3512 4 77 0 4
+FILE core_v2/adapter_sse.goose 262 201 1811 10 77 0 0
+FILE core_v2/adapter_wire.goose 145 92 1090 6 63 0 0
+FILE core_v2/ir.goose 241 116 1562 34 48 0 0
+FILE core_v2/sim.goose 341 260 3550 4 76 0 0
 FILE core_v2/step.goose 575 357 4366 9 62 0 0
 FILE http/legacy_sse.goose 150 107 1235 8 71 0 0
 FILE http/security.goose 467 329 3502 21 70 0 0

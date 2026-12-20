@@ -59,9 +59,11 @@ fn test_adapter_wire_single_and_batch(t: lit::T&) {
         sub.assert_true(envs[1].is_batch && envs[1].batch_idx == 1 && !envs[1].has_id);
         sub.assert_true(envs[1].method == v2::McpMethod.Initialized);
 
-        let id_ok, ok_id = v2::parse_last_event_id_u64("42");
+        let id_ok, ok_id = v2::parse_u64_dec("42");
         sub.assert_true(ok_id && id_ok == 42);
-        let _, bad_id = v2::parse_last_event_id_u64("99999999999999999999999");
+        let id_max, ok_max = v2::parse_u64_dec("18446744073709551615");
+        sub.assert_true(ok_max && id_max == 18446744073709551615);
+        let _, bad_id = v2::parse_u64_dec("18446744073709551616");
         sub.assert_false(bad_id);
     };
 }

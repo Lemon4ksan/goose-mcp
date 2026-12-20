@@ -243,13 +243,34 @@ fn emit_fx(out_fx: McpEffect[:], n: i64&, fx: McpEffect, dropped: u64&) -> bool 
     return true;
 }
 
+fn fnv1a_byte(h_bits: i64, b: u8) -> i64 {
+    let h = ((h_bits as! u64) ^ b) * 0x100000001b3;
+    return h as! i64;
+}
+
 fn fnv1a_u64(data: const u8[:]) -> u64 {
-    var h: u64 = 0xcbf29ce484222325;
+    var h_bits: i64 = 0xcbf29ce484222325 as! i64;
     for b in data {
-        h ^= b;
-        h *= 0x100000001b3;
+        h_bits = fnv1a_byte(h_bits, b);
     }
-    return h;
+    return h_bits as! u64;
+}
+
+// Parses an unsigned decimal u64 using overflow-checked i64 limbs (max 18446744073709551615).
+fn parse_u64_dec(raw: const u8[:]) -> u64, bool {
+    guard raw.len > 0 && raw.len <= 20 else { return 0, false; }
+    var hi: i64 = 0;
+    var lo: i64 = 0;
+    for b in raw {
+        guard b >= '0' && b <= '9' else { return 0, false; }
+        let carry = lo / 100000000;
+        lo = (lo % 100000000) * 10 + (b - '0');
+        hi = hi * 10 + carry;
+        if hi > 18446744073 || (hi == 18446744073 && lo > 709551615) {
+            return 0, false;
+        }
+    }
+    return (hi as u64) * 1000000000 + (lo as u64), true;
 }
 
 fn mix_u64(x: u64) -> u64 {
