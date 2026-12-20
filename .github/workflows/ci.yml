@@ -42,6 +42,9 @@ jobs:
       - name: Check SPDX license headers
         run: python3 tools/licensing.py --check
 
+      - name: Validate logbook annotations and docs/internals.md
+        run: python3 tools/logbook.py --check
+
       - name: Install and run ruff
         run: |
           python3 -m pip install --no-cache-dir ruff

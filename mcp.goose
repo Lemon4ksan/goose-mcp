@@ -42,3 +42,9 @@ import client.dispatch;
 
 import transport.memory;
 import transport.stdio;
+
+import core_v2.ir;
+import core_v2.step;
+import core_v2.adapter_wire;
+import core_v2.adapter_sse;
+import core_v2.sim;

@@ -163,6 +163,8 @@ fn send_sse_stream_headers<Io>(io: Io&, session_id: const u8[:], close_conn: boo
     head.append("Content-Type: text/event-stream\r\n");
     head.append("Cache-Control: no-cache, no-transform\r\n");
     head.append("Transfer-Encoding: chunked\r\n");
+    // Defense(header-injection): emits Mcp-Session-Id only after visible-ASCII validation passes.
+    // Cost: removing this lets control bytes or CRLF in session IDs split HTTP response headers.
     if session_id.len > 0 && is_valid_session_id(session_id) {
         head.append("Mcp-Session-Id: ");
         head.append(session_id);
@@ -984,6 +986,8 @@ fn finish_post_session_state(
             let _ = set_session_initialized(state.sessions, sess_slot, true);
         }
     }
+    // Invariant(session-isolation): restores Server lifecycle unless the handler closed the server.
+    // Cost: removing this leaks one HTTP session lifecycle state into later requests on Server.
     if restore_srv && srv.lifecycle != mcp_types::ServerLifecycleState.Closed {
         restore_server_lifecycle(srv, saved);
     }
@@ -1063,6 +1067,8 @@ fn handle_mcp_post<Io, Stage, Verifier, F>(
     now_ms:     i64,
     close_conn: bool,
 ) -> bool {
+    // Defense(http-gate): runs Origin, Bearer, and rate-limit checks before reading POST bodies.
+    // Cost: removing this lets unauthenticated or cross-origin payloads reach frame decoding.
     guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
         return true;
     }
@@ -1089,6 +1095,8 @@ fn handle_mcp_post<Io, Stage, Verifier, F>(
 
     var sse_pump = build_http_sse_pump(srv, state, sess_slot, close_conn);
     var ok_disp = false;
+    // Quirk(http-sse-pump): bidirectional S2C pump requires live client and listener socket fds.
+    // Cost: removing this passes invalid fd -1 into epoll setup and fails POST stream dispatch.
     if accepts_sse && state.active_client_fd > 0 && state.active_listener_fd > 0 {
         ok_disp = mcp_server::dispatch_frame<Stage, HttpSsePump>(
             srv, body_buf[..], stage, sse_pump, state.outbox,
@@ -1219,6 +1227,8 @@ fn handle_mcp_get<Io, Verifier>(
     now_ms:     i64,
     close_conn: bool,
 ) -> bool {
+    // Defense(http-gate-get): runs Origin, Bearer, and rate-limit checks before SSE upgrade or replay.
+    // Cost: removing this lets unauthenticated callers open SSE streams or read replayed events.
     guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
         return true;
     }
@@ -1252,6 +1262,8 @@ fn handle_mcp_delete<Io, Verifier>(
     now_ms:     i64,
     close_conn: bool,
 ) -> bool {
+    // Defense(http-gate-delete): runs Origin, Bearer, and rate-limit checks before session teardown.
+    // Cost: removing this lets unauthenticated or cross-origin DELETE requests close live sessions.
     guard run_http_security_gate(io, state, verifier, req, peer_ip, now_ms, close_conn) else {
         return true;
     }

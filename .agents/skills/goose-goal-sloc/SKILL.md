@@ -29,7 +29,7 @@ BCE proofs, or RFC boundary checks for fewer lines.
 
 ## Workflow
 
-1. **Pin baseline**: run `just sloc-ratchet` and `just sloc-profile` (or
+1. **Pin baseline**: run `just sloc-ratchet` (or
    `goose-lit sloc <target> --smells --bce`). Record starting `SLOC`, `Stmts`,
    `Smells`, `bce_kept`, and scope `cycles`.
 2. **Identify irreducible floor**: RFC static tables, crypto S-boxes, C shims.
@@ -68,5 +68,3 @@ BCE proofs, or RFC boundary checks for fewer lines.
 
 - Compiler-verified idioms and quirks:
   [goose-canonical-patterns.md](references/goose-canonical-patterns.md)
-- `goose-wing` wave targets and commands:
-  [goose-wing-campaign-plan.md](references/goose-wing-campaign-plan.md)
