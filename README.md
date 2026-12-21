@@ -10,11 +10,8 @@
 Sans-IO Model Context Protocol (MCP) server and client library for [Goose](https://github.com/aardappel/goose) (`v2026.5+`), supporting revisions `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and opt-in stateless `2026-07-28`.
 
 <p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/arch-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/arch-light.svg">
-    <img alt="goose-mcp architecture" src=".github/assets/arch-light.svg" width="740">
-  </picture>
+  <img src=".github/assets/arch-dark.svg#gh-dark-mode-only" alt="goose-mcp architecture" width="740">
+  <img src=".github/assets/arch-light.svg#gh-light-mode-only" alt="goose-mcp architecture" width="740">
 </p>
 
 ## Quick start
