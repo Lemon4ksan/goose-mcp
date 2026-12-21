@@ -12,6 +12,7 @@ Sans-IO Model Context Protocol (MCP) server and client library for [Goose](https
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/arch-light.svg">
     <img alt="goose-mcp architecture" src=".github/assets/arch-light.svg" width="740">
   </picture>
 </p>
@@ -94,4 +95,6 @@ just license-check
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
+Apache License 2.0. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
